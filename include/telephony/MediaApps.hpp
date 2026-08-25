@@ -29,6 +29,12 @@ namespace sipgw {
 using namespace nitro;
 using namespace util;
 
+struct MediaDtmfEdge {
+    unsigned event;
+    bool fired;
+    MediaDtmfEdge() : event(255), fired(false) {}
+};
+
 class MediaApps {
 public:
     typedef boost::function<void(const std::string &call_id, const std::string &action,
@@ -163,10 +169,44 @@ public:
 
     void stop_app(const std::string &call_id) { apps_.erase(call_id); }
 
+    bool has_app(const std::string &call_id) const {
+        return apps_.find(call_id) != apps_.end();
+    }
+
+    bool start_moh(const std::string &call_id, int timeout_seconds,
+                   bool answer = true) {
+        LocalApp a;
+        a.mode = LocalApp::MOH;
+        a.ticks = 0;
+        a.max_ticks = timeout_seconds > 0 ? timeout_seconds * 50 : 3000;
+        apps_[call_id] = a;
+        if (agent_ && answer) agent_->accept_call(call_id, EndPoint());
+        return true;
+    }
+
+    // Returns true once per RFC 2833 key-up. Shared by IVR and in-call *2.
+    bool dtmf_digit(const std::string &call_id, uint8_t pt,
+                   const uint8_t *payload, size_t len, char &out) {
+        out = 0;
+        if (!payload || pt == 0 || pt == 8 || pt == 9) return false;
+        if (len < 4 || len > 16) return false;
+        unsigned event = payload[0] & 0x7f;
+        bool end = (payload[1] & 0x80) != 0;
+        static const char map[] = "0123456789*#ABCD";
+        if (event > 15) return false;
+        MediaDtmfEdge &s = dtmf_[call_id];
+        if (event != s.event) { s.event = event; s.fired = false; }
+        if (!end || s.fired) return false;
+        s.fired = true;
+        out = map[event];
+        return true;
+    }
+
     void on_call_ended(const std::string &call_id) {
         finish_vm_if_needed(call_id, true);
         stop_recording(call_id);
         apps_.erase(call_id);
+        dtmf_.erase(call_id);
     }
 
     void set_bot_done_handler(const BotDoneHandler &h) { bot_done_ = h; }
@@ -182,7 +222,7 @@ private:
     };
     struct LocalApp {
         enum Mode { NONE, VM_GREET, VM_RECORD, BOT_PROMPT, BOT_LISTEN, BOT_SPEAK,
-                    IVR_COLLECT };
+                    IVR_COLLECT, MOH };
         Mode mode;
         int tenant_id, ticks, max_ticks, listen_samples;
         unsigned dtmf_event;
@@ -231,9 +271,13 @@ private:
     void step_app(const std::string &call_id, LocalApp &a) {
         a.ticks++;
         if (a.mode == LocalApp::VM_GREET || a.mode == LocalApp::BOT_PROMPT ||
-            a.mode == LocalApp::BOT_SPEAK || a.mode == LocalApp::IVR_COLLECT) {
-            play_tone_frame(call_id, a.mode == LocalApp::IVR_COLLECT ? 350.0
-                           : (a.mode == LocalApp::BOT_SPEAK ? 660.0 : 440.0));
+            a.mode == LocalApp::BOT_SPEAK || a.mode == LocalApp::IVR_COLLECT ||
+            a.mode == LocalApp::MOH) {
+            double f = 440.0;
+            if (a.mode == LocalApp::IVR_COLLECT) f = 350.0;
+            else if (a.mode == LocalApp::MOH) f = 425.0;
+            else if (a.mode == LocalApp::BOT_SPEAK) f = 660.0;
+            play_tone_frame(call_id, f);
         }
         if (a.mode == LocalApp::VM_GREET && a.ticks >= a.max_ticks) {
             a.mode = LocalApp::VM_RECORD;
@@ -268,6 +312,10 @@ private:
             std::string cid = call_id;
             apps_.erase(call_id);
             if (bot_done_) bot_done_(cid, "timeout", "");
+        } else if (a.mode == LocalApp::MOH && a.ticks >= a.max_ticks) {
+            std::string cid = call_id;
+            apps_.erase(call_id);
+            if (bot_done_) bot_done_(cid, "queue_overflow", "");
         }
     }
 
@@ -300,19 +348,9 @@ private:
     // RFC 2833 / telephone-event: 4-byte payload, event 0-15, end bit in byte 1.
     void maybe_dtmf(const std::string &call_id, LocalApp &a, uint8_t pt,
                    const uint8_t *payload, size_t len) {
-        if (pt == 0 || pt == 8 || pt == 9) return; // G.711 / G.722 audio
-        if (len < 4 || len > 16) return;
-        unsigned event = payload[0] & 0x7f;
-        bool end = (payload[1] & 0x80) != 0;
-        static const char map[] = "0123456789*#ABCD";
-        if (event > 15) return;
-        if (event != a.dtmf_event) {
-            a.dtmf_event = event;
-            a.dtmf_fired = false;
-        }
-        if (!end || a.dtmf_fired) return;
-        a.dtmf_fired = true;
-        char digit = map[event];
+        (void)a;
+        char digit = 0;
+        if (!dtmf_digit(call_id, pt, payload, len, digit)) return;
         std::string cid = call_id;
         std::string d(1, digit);
         apps_.erase(call_id);
@@ -354,6 +392,7 @@ private:
     Timer::Pointer tick_;
     std::map<std::string, Rec> recs_;
     std::map<std::string, LocalApp> apps_;
+    std::map<std::string, MediaDtmfEdge> dtmf_;
     telephony::G722Codec g722_;
     BotDoneHandler bot_done_;
     uint16_t seq_;

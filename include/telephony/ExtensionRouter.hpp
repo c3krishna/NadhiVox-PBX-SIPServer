@@ -63,7 +63,8 @@ struct RouteResult {
         PROVIDER,       // named [provider.*] peer
         VOICEMAIL,
         VOICEBOT,
-        IVR
+        IVR,
+        QUEUE
     };
 
     Kind kind;
@@ -72,6 +73,7 @@ struct RouteResult {
     std::string mailbox;                // set for VOICEMAIL
     std::string bot_name;               // set for VOICEBOT
     std::string ivr_name;               // set for IVR
+    std::string queue_name;             // set for QUEUE
     std::vector<ContactTarget> targets; // set for EXTENSION
     std::string matched_did;            // non-empty when a DID rule matched
 
@@ -112,12 +114,13 @@ public:
             r.matched_did = d->did;
             std::string dtype = d->destination_type;
             std::string dest = d->destination;
-            const PbxTimeRoute *tr = store_.find_active_time_route(d->did);
+            bool holiday = store_.is_holiday(d->tenant_id);
+            const PbxTimeRoute *tr = store_.find_active_time_route(d->did, holiday);
             if (tr) {
                 dtype = tr->dest_type;
                 dest = tr->dest;
             }
-            return apply_destination(dtype, dest, d->did);
+            return apply_destination(dtype, dest, d->did, holiday);
             } // from_ok && to_ok
         }
 
@@ -152,7 +155,8 @@ public:
 private:
     RouteResult apply_destination(const std::string &dtype,
                                   const std::string &dest,
-                                  const std::string &matched_did) const {
+                                  const std::string &matched_did,
+                                  bool holiday = false) const {
         RouteResult r;
         r.matched_did = matched_did;
         if (dtype == "extension") {
@@ -187,11 +191,16 @@ private:
         }
         if (dtype == "ivr") {
             const PbxIvrMenu *m = store_.find_ivr(dest);
-            if (m && !m->is_open_now() && !m->closed_dest.empty())
+            if (m && (holiday || !m->is_open_now()) && !m->closed_dest.empty())
                 return apply_destination(m->closed_dest_type, m->closed_dest,
-                                         matched_did);
+                                         matched_did, holiday);
             r.kind = RouteResult::IVR;
             r.ivr_name = dest;
+            return r;
+        }
+        if (dtype == "queue") {
+            r.kind = RouteResult::QUEUE;
+            r.queue_name = dest;
             return r;
         }
         return r;

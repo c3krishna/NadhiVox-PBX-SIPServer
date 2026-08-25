@@ -16,6 +16,7 @@
 #include <map>
 #include <vector>
 #include <iostream>
+#include <set>
 #include <cstdio>
 #include <ctime>
 #include <openssl/evp.h>
@@ -140,8 +141,21 @@ struct PbxTimeRoute {
     std::string match_did;
     int         dow_mask, start_minute, end_minute, priority;
     std::string dest_type, dest;
+    bool        holiday_only;
     PbxTimeRoute()
-        : dow_mask(127), start_minute(0), end_minute(1440), priority(0) {}
+        : dow_mask(127), start_minute(0), end_minute(1440), priority(0),
+          holiday_only(false) {}
+};
+
+struct PbxQueue {
+    long        queue_id;
+    int         tenant_id;
+    std::string name;
+    int         timeout_seconds;
+    int         ring_seconds;
+    std::string overflow_dest_type, overflow_dest;
+    std::vector<std::string> members;
+    PbxQueue() : queue_id(0), tenant_id(0), timeout_seconds(60), ring_seconds(15) {}
 };
 
 // Local clock window. dow_mask bit0=Sun .. bit6=Sat. start==end means
@@ -209,6 +223,10 @@ public:
                       << std::flush;
         PgResult tro = db.exec_sync(time_sql());
         if (tro.ok()) load_time_routes(tro);
+        PgResult hol = db.exec_sync(holiday_sql());
+        if (hol.ok()) load_holidays(hol);
+        PgResult q = db.exec_sync(queue_sql());
+        if (q.ok()) load_queues(q);
         loaded_ = true;
         return true;
     }
@@ -262,16 +280,35 @@ public:
         std::map<std::string, PbxIvrMenu>::const_iterator i = ivr_by_name_.find(name);
         return i == ivr_by_name_.end() ? NULL : &i->second;
     }
-    const PbxTimeRoute *find_active_time_route(const std::string &did) const {
+    const PbxTimeRoute *find_active_time_route(const std::string &did,
+                                               bool holiday = false) const {
         const PbxTimeRoute *best = NULL;
         for (size_t i = 0; i < time_routes_.size(); ++i) {
             const PbxTimeRoute &r = time_routes_[i];
             if (!r.match_did.empty() && r.match_did != did) continue;
-            if (!pbx_time_window_hit(r.dow_mask, r.start_minute, r.end_minute))
-                continue;
+            if (holiday) {
+                if (!r.holiday_only) continue;
+            } else {
+                if (r.holiday_only) continue;
+                if (!pbx_time_window_hit(r.dow_mask, r.start_minute, r.end_minute))
+                    continue;
+            }
             if (!best || r.priority > best->priority) best = &r;
         }
         return best;
+    }
+    bool is_holiday(int tenant_id) const {
+        time_t now = time(NULL);
+        struct tm t;
+        localtime_r(&now, &t);
+        char buf[40];
+        snprintf(buf, sizeof(buf), "%d|%04d-%02d-%02d", tenant_id,
+                 t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+        return holidays_.find(buf) != holidays_.end();
+    }
+    const PbxQueue *find_queue(const std::string &name) const {
+        std::map<std::string, PbxQueue>::const_iterator i = queues_.find(name);
+        return i == queues_.end() ? NULL : &i->second;
     }
     const PbxGwSettings &settings() const { return settings_; }
     const std::vector<PbxVoicebot> &voicebots() const { return bots_; }
@@ -356,8 +393,19 @@ private:
     }
     static const char *time_sql() {
         return "SELECT match_did, dow_mask, start_minute, end_minute, "
-               "dest_type, dest, priority FROM pbx_time_route "
+               "dest_type, dest, priority, holiday_only FROM pbx_time_route "
                "WHERE enabled = TRUE ORDER BY priority DESC";
+    }
+    static const char *holiday_sql() {
+        return "SELECT tenant_id, holiday_date::text AS holiday_date FROM pbx_holiday";
+    }
+    static const char *queue_sql() {
+        return "SELECT q.queue_id, q.tenant_id, q.name, q.timeout_seconds, "
+               "q.overflow_dest_type, q.overflow_dest, q.ring_seconds, "
+               "COALESCE(m.extension,'') AS member_ext "
+               "FROM pbx_queue q "
+               "LEFT JOIN pbx_queue_member m ON m.queue_id = q.queue_id "
+               "WHERE q.enabled = TRUE";
     }
 
     static std::string tenant_key(int tid, const std::string &ext) {
@@ -465,11 +513,25 @@ private:
     void on_ivr(PgDatabase &db, const PgResult &ivr) {
         if (ivr.ok()) load_ivr(ivr);
         db.exec_async(time_sql(),
-                      boost::bind(&PbxStore::on_time_routes, this, _1));
+                      boost::bind(&PbxStore::on_time_routes, this,
+                                  boost::ref(db), _1));
     }
 
-    void on_time_routes(const PgResult &r) {
+    void on_time_routes(PgDatabase &db, const PgResult &r) {
         if (r.ok()) load_time_routes(r);
+        db.exec_async(holiday_sql(),
+                      boost::bind(&PbxStore::on_holidays, this,
+                                  boost::ref(db), _1));
+    }
+
+    void on_holidays(PgDatabase &db, const PgResult &r) {
+        if (r.ok()) load_holidays(r);
+        db.exec_async(queue_sql(),
+                      boost::bind(&PbxStore::on_queues, this, _1));
+    }
+
+    void on_queues(const PgResult &r) {
+        if (r.ok()) load_queues(r);
     }
 
     void load_tenants(const PgResult &r) {
@@ -589,7 +651,43 @@ private:
             t.dest_type = r.get(i, "dest_type");
             t.dest = r.get(i, "dest");
             t.priority = (int)r.get_long(i, "priority");
+            t.holiday_only = r.get_bool(i, "holiday_only");
             time_routes_.push_back(t);
+        }
+    }
+
+    void load_holidays(const PgResult &r) {
+        holidays_.clear();
+        if (!r.ok()) return;
+        for (int i = 0; i < r.rows(); ++i) {
+            char buf[40];
+            snprintf(buf, sizeof(buf), "%ld|%s",
+                     r.get_long(i, "tenant_id"),
+                     r.get(i, "holiday_date").c_str());
+            holidays_.insert(buf);
+        }
+    }
+
+    void load_queues(const PgResult &r) {
+        queues_.clear();
+        if (!r.ok()) return;
+        for (int i = 0; i < r.rows(); ++i) {
+            std::string name = r.get(i, "name");
+            if (name.empty()) continue;
+            PbxQueue &q = queues_[name];
+            if (q.name.empty()) {
+                q.queue_id = r.get_long(i, "queue_id");
+                q.tenant_id = (int)r.get_long(i, "tenant_id");
+                q.name = name;
+                q.timeout_seconds = (int)r.get_long(i, "timeout_seconds");
+                if (q.timeout_seconds <= 0) q.timeout_seconds = 60;
+                q.ring_seconds = (int)r.get_long(i, "ring_seconds");
+                if (q.ring_seconds <= 0) q.ring_seconds = 15;
+                q.overflow_dest_type = r.get(i, "overflow_dest_type");
+                q.overflow_dest = r.get(i, "overflow_dest");
+            }
+            std::string mem = r.get(i, "member_ext");
+            if (!mem.empty()) q.members.push_back(mem);
         }
     }
 
@@ -603,6 +701,8 @@ private:
     std::vector<ServiceProviderConfig>  trunks_;
     std::map<std::string, PbxIvrMenu>   ivr_by_name_;
     std::vector<PbxTimeRoute>           time_routes_;
+    std::set<std::string>               holidays_;
+    std::map<std::string, PbxQueue>     queues_;
     PbxGwSettings                       settings_;
     PgResult pending_ext_;
     bool loaded_;

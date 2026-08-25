@@ -84,3 +84,32 @@ WHERE NOT EXISTS (
 INSERT INTO pbx_voicemail_box (tenant_id, mailbox, email)
 VALUES (1, '1001', ''), (1, '1002', ''), (1, '1003', '')
 ON CONFLICT (tenant_id, mailbox) DO NOTHING;
+
+INSERT INTO pbx_holiday (tenant_id, holiday_date, name)
+VALUES (1, DATE '2026-01-01', 'New Year')
+ON CONFLICT (tenant_id, holiday_date) DO NOTHING;
+
+-- Holiday overlay: company DID to voicemail on listed holiday dates.
+INSERT INTO pbx_time_route
+    (tenant_id, match_did, dow_mask, start_minute, end_minute,
+     dest_type, dest, priority, enabled, holiday_only)
+SELECT 1, '918041999800', 127, 0, 1440, 'voicemail', '1001', 20, TRUE, TRUE
+WHERE NOT EXISTS (
+    SELECT 1 FROM pbx_time_route
+    WHERE tenant_id = 1 AND match_did = '918041999800' AND holiday_only = TRUE
+);
+
+INSERT INTO pbx_queue (tenant_id, name, timeout_seconds, overflow_dest_type, overflow_dest, ring_seconds)
+VALUES (1, 'support', 60, 'voicemail', '1001', 15)
+ON CONFLICT (tenant_id, name) DO NOTHING;
+
+INSERT INTO pbx_queue_member (queue_id, extension)
+SELECT q.queue_id, e.ext
+FROM pbx_queue q
+CROSS JOIN (VALUES ('1001'), ('1002')) AS e(ext)
+WHERE q.tenant_id = 1 AND q.name = 'support'
+ON CONFLICT (queue_id, extension) DO NOTHING;
+
+INSERT INTO pbx_did (tenant_id, did, destination_type, destination, description)
+VALUES (1, '918041999801', 'queue', 'support', 'Support queue')
+ON CONFLICT (tenant_id, did) DO NOTHING;

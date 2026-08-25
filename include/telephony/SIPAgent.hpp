@@ -1015,6 +1015,11 @@ public :
         send_invite_request();
     }
 
+    void reply_method(const SIPRequest &request, unsigned int code,
+                      const char *phrase, const char *method) {
+        send_method_response(request, code, phrase, method);
+    }
+
     bool process_request(
         const SIPRequest &request,
         const SharedObject::Pointer &owner,
@@ -2706,6 +2711,23 @@ string int2hex(unsigned int val, bool lowercase)
         send_without_retry(sip_data, buffer);
     }
 
+    void send_method_response(const SIPRequest &request, unsigned int code,
+                              const char *phrase, const char *method) {
+        SharedBuffer::Pointer buffer = new SharedBuffer(2048);
+        BufferWriter buffer_writer(buffer->bytes());
+        SIPWriter sip_writer(buffer_writer.stream());
+        sip_writer.write_method_response(
+            code, phrase, method,
+            local_uri_, remote_uri_,
+            string_to_bytes(local_tag_), string_to_bytes(remote_tag_),
+            request.via_count, request.via,
+            string_to_bytes(call_id_),
+            request.cseq_value
+        );
+        ByteRange sip_data = buffer_writer.written_bytes();
+        send_without_retry(sip_data, buffer);
+    }
+
     void cancel_retry() {
         if (!retrying_send_)
             return;
@@ -3113,6 +3135,10 @@ public :
     ) = 0;
     virtual void call_sms_notification(int type) = 0;
     virtual void call_email_notification(int type) = 0;
+    virtual void incoming_refer(const std::string &call_id,
+                                const std::string &refer_to) {
+        (void)call_id; (void)refer_to;
+    }
 
 
 };
@@ -3932,6 +3958,29 @@ private :
             }
             else {
                 SIPSession::Pointer session = si->second;
+                if (request.method == "REFER") {
+                    session->reply_method(request, 202, "Accepted", "REFER");
+                    std::string raw((const char *)bytes.begin(),
+                                    (const char *)bytes.end());
+                    std::string refer_to;
+                    size_t p = raw.find("Refer-To:");
+                    if (p == std::string::npos) p = raw.find("refer-to:");
+                    if (p != std::string::npos) {
+                        size_t e = raw.find("\r\n", p);
+                        if (e == std::string::npos) e = raw.size();
+                        refer_to = raw.substr(p + 9, e - (p + 9));
+                        while (!refer_to.empty() && (refer_to[0] == ' ' || refer_to[0] == '\t'))
+                            refer_to.erase(0, 1);
+                    }
+                    std::cout << "\n[SIP] REFER " << session->call_id()
+                              << " -> " << refer_to << std::flush;
+                    callback_->incoming_refer(session->call_id(), refer_to);
+                    return;
+                }
+                if (request.method == "INFO") {
+                    session->reply_method(request, 200, "OK", "INFO");
+                    return;
+                }
                 if (!session->process_request(request, owner, error)) {
                     if (SIP_AGENT_DEBUG) {
                         std::cout << "\nSIP ERROR: " << error.message() << "\n";

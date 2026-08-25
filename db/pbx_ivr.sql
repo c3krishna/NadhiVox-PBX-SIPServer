@@ -5,7 +5,7 @@ BEGIN;
 
 ALTER TABLE pbx_did DROP CONSTRAINT IF EXISTS pbx_did_dest_type_chk;
 ALTER TABLE pbx_did ADD CONSTRAINT pbx_did_dest_type_chk CHECK (destination_type IN
-    ('extension','application','provider','voicemail','voicebot','ivr'));
+    ('extension','application','provider','voicemail','voicebot','ivr','queue'));
 
 CREATE TABLE IF NOT EXISTS pbx_ivr_menu (
     menu_id              BIGSERIAL PRIMARY KEY,

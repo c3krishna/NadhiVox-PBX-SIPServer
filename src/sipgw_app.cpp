@@ -17,6 +17,8 @@
 #include <sstream>
 #include <cstring>
 #include <cstdlib>
+#include <ctime>
+#include <cctype>
 #include <cstdio>
 #include <netdb.h>
 #include <arpa/inet.h>
@@ -179,8 +181,16 @@ struct B2BPair {
     int hops;
     Timer::Pointer no_answer_timer;
     std::string ivr_name;
+    std::string queue_name;
+    bool in_queue;
+    size_t queue_idx;
+    time_t queue_start;
+    int dtmf_feat;           // 0 idle, 1 saw *, 2 collecting xfer dest
+    std::string dtmf_buf;
+    bool cdr_open;
 
-    B2BPair() : answered(false), hops(0) {}
+    B2BPair() : answered(false), hops(0), in_queue(false), queue_idx(0),
+                queue_start(0), dtmf_feat(0), cdr_open(false) {}
 };
 
 static const int PBX_MAX_FORWARD_HOPS = 5;
@@ -410,6 +420,11 @@ static bool pbx_dial_target(B2BPair *p, const std::string &target);
 static bool pbx_try_forward(B2BPair *p, const std::string &target,
                             const char *reason, bool cancel_current = true);
 static void pbx_no_answer_expired(std::string inbound_id);
+static bool pbx_queue_ring(B2BPair *p);
+static void pbx_queue_retry(std::string inbound_id);
+static bool pbx_blind_transfer(const std::string &from_leg, const std::string &target);
+static void pbx_cdr_start(B2BPair *p);
+static void pbx_cdr_end(const std::string &call_id, const char *disp);
 
 static void pbx_arm_no_answer(B2BPair *p, int seconds) {
     if (seconds <= 0) return;
@@ -562,6 +577,16 @@ static bool pbx_dial_target(B2BPair *p, const std::string &target) {
         return app.media.start_ivr(p->inbound_id, m ? m->tenant_id : 1,
             rr.ivr_name, m ? m->timeout_seconds : 12, !p->answered);
     }
+    if (rr.kind == sipgw::RouteResult::QUEUE) {
+        p->queue_name = rr.queue_name;
+        p->in_queue = true;
+        p->answered = true;
+        p->queue_start = time(NULL);
+        const sipgw::PbxQueue *q = app.store.find_queue(rr.queue_name);
+        int to = q ? q->timeout_seconds : 60;
+        app.media.start_moh(p->inbound_id, to, !p->answered);
+        return pbx_queue_ring(p) || true; // stay on MOH even if nobody is free
+    }
 
     // ---- external number: fall back to INI provider routing ----
     sipgw::RouteDecision d = sipgw::select_route(app.cfg, target, "provider");
@@ -603,6 +628,17 @@ static void on_media_app_done(const std::string &call_id,
     std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(call_id);
     if (it == app.b2b_by_id.end()) return;
     B2BPair *p = it->second;
+    if (action == "queue_overflow") {
+        p->in_queue = false;
+        const sipgw::PbxQueue *q = app.store.find_queue(p->queue_name);
+        std::string dtype = q ? q->overflow_dest_type : "voicemail";
+        std::string dest = q ? q->overflow_dest : std::string("1001");
+        std::cout << "\n[QUEUE] overflow " << p->queue_name << " -> "
+                  << dtype << ":" << dest << std::flush;
+        if (!pbx_apply_ivr_dest(p, dtype, dest) && app.agent)
+            app.agent->end_call(call_id);
+        return;
+    }
     const sipgw::PbxIvrMenu *m = app.store.find_ivr(p->ivr_name);
     std::string dtype, dest;
     if (action == "digit") {
@@ -637,6 +673,138 @@ static void on_media_app_done(const std::string &call_id,
     }
 }
 
+static void pbx_cdr_start(B2BPair *p) {
+    if (!p || !app.db || p->cdr_open) return;
+    p->cdr_open = true;
+    std::string cid = app.db->quote(p->inbound_id);
+    std::string from = app.db->quote(p->caller);
+    std::string to = app.db->quote(p->original_called);
+    char sql[1024];
+    snprintf(sql, sizeof(sql),
+        "INSERT INTO pbx_cdr (tenant_id, call_id, caller, callee, disposition) "
+        "VALUES (1, %s, %s, %s, 'trying')",
+        cid.c_str(), from.c_str(), to.c_str());
+    app.db->exec_async(sql);
+}
+
+static void pbx_cdr_end(const std::string &call_id, const char *disp) {
+    if (!app.db) return;
+    std::string cid = app.db->quote(call_id);
+    std::string d = app.db->quote(disp ? disp : "ended");
+    char sql[1024];
+    snprintf(sql, sizeof(sql),
+        "UPDATE pbx_cdr SET ended_at = now(), "
+        "duration_sec = GREATEST(0, EXTRACT(EPOCH FROM (now() - started_at))::int), "
+        "disposition = %s WHERE call_id = %s AND ended_at IS NULL",
+        d.c_str(), cid.c_str());
+    app.db->exec_async(sql);
+}
+
+static std::string refer_to_user(const std::string &h) {
+    std::string s = h;
+    size_t a = s.find('<');
+    size_t b = s.find('>');
+    if (a != std::string::npos && b != std::string::npos && b > a)
+        s = s.substr(a + 1, b - a - 1);
+    size_t sc = s.find(';');
+    if (sc != std::string::npos) s = s.substr(0, sc);
+    size_t col = s.find(':');
+    if (col != std::string::npos &&
+        (s.compare(0, col, "sip") == 0 || s.compare(0, col, "sips") == 0))
+        s = s.substr(col + 1);
+    size_t at = s.find('@');
+    if (at != std::string::npos) s = s.substr(0, at);
+    while (!s.empty() && (s[0] == ' ' || s[0] == '\t')) s.erase(0, 1);
+    return s;
+}
+
+static bool pbx_blind_transfer(const std::string &from_leg, const std::string &target) {
+    if (target.empty() || !app.agent) return false;
+    std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(from_leg);
+    if (it == app.b2b_by_id.end()) return false;
+    B2BPair *p = it->second;
+    if (!p->answered) return false;
+    if (from_leg == p->inbound_id && !p->outbound_id.empty()) {
+        std::string a = p->inbound_id, b = p->outbound_id;
+        p->inbound_id = b;
+        p->outbound_id = a;
+    }
+    std::string xfer = p->outbound_id;
+    if (xfer.empty()) return false;
+    b2b_detach_outbound(p);
+    app.agent->end_call(xfer);
+    p->answered = true;
+    p->in_queue = false;
+    app.media.stop_app(p->inbound_id);
+    std::cout << "\n[XFER] " << from_leg << " blind -> " << target << std::flush;
+    return pbx_dial_target(p, target);
+}
+
+static void pbx_queue_retry(std::string inbound_id) {
+    std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(inbound_id);
+    if (it == app.b2b_by_id.end()) return;
+    B2BPair *p = it->second;
+    if (!p->in_queue) return;
+    if (!pbx_queue_ring(p) && p->no_answer_timer) {
+        p->no_answer_timer->expires_from_now(Timing::seconds(5));
+        p->no_answer_timer->wait(boost::bind(&pbx_queue_retry, p->inbound_id));
+    }
+}
+
+static bool pbx_queue_ring(B2BPair *p) {
+    if (!p || p->queue_name.empty() || !app.router) return false;
+    const sipgw::PbxQueue *q = app.store.find_queue(p->queue_name);
+    if (!q || q->members.empty()) return false;
+    for (size_t n = 0; n < q->members.size(); ++n) {
+        size_t i = (p->queue_idx + n) % q->members.size();
+        const std::string &ext = q->members[i];
+        sipgw::RouteResult rr = app.router->route(ext, "");
+        if (rr.kind != sipgw::RouteResult::EXTENSION) continue;
+        p->queue_idx = (i + 1) % q->members.size();
+        std::cout << "\n[QUEUE] " << p->queue_name << " ringing " << ext
+                  << std::flush;
+        if (!pbx_dial_target(p, ext)) continue;
+        if (p->no_answer_timer) p->no_answer_timer->cancel();
+        pbx_arm_no_answer(p, q->ring_seconds);
+        return true;
+    }
+    if (!p->no_answer_timer) p->no_answer_timer = new Timer(app.io);
+    p->no_answer_timer->expires_from_now(Timing::seconds(5));
+    p->no_answer_timer->wait(boost::bind(&pbx_queue_retry, p->inbound_id));
+    return false;
+}
+
+static void pbx_on_feature_dtmf(const std::string &call_id, char digit) {
+    std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(call_id);
+    if (it == app.b2b_by_id.end()) return;
+    B2BPair *p = it->second;
+    if (!p->answered) return;
+    if (digit == '*') { p->dtmf_feat = 1; p->dtmf_buf.clear(); return; }
+    if (p->dtmf_feat == 1) {
+        if (digit == '2') { p->dtmf_feat = 2; p->dtmf_buf.clear(); return; }
+        p->dtmf_feat = 0;
+        return;
+    }
+    if (p->dtmf_feat == 2) {
+        if (digit == '#') {
+            std::string dest = p->dtmf_buf;
+            p->dtmf_feat = 0;
+            p->dtmf_buf.clear();
+            pbx_blind_transfer(call_id, dest);
+            return;
+        }
+        if (digit >= '0' && digit <= '9') {
+            p->dtmf_buf.push_back(digit);
+            if (p->dtmf_buf.size() >= 4) {
+                std::string dest = p->dtmf_buf;
+                p->dtmf_feat = 0;
+                p->dtmf_buf.clear();
+                pbx_blind_transfer(call_id, dest);
+            }
+        }
+    }
+}
+
 static void pbx_release_call(B2BPair *p) {
     std::string in = p->inbound_id;
     std::string out = p->outbound_id;
@@ -650,7 +818,24 @@ static void pbx_no_answer_expired(std::string inbound_id) {
         app.b2b_by_id.find(inbound_id);
     if (it == app.b2b_by_id.end()) return;
     B2BPair *p = it->second;
-    if (p->answered) return;
+    if (p->answered && !p->in_queue) return;
+    if (p->in_queue) {
+        std::cout << "\n[QUEUE] no answer, hunting next in "
+                  << p->queue_name << std::flush;
+        if (!p->outbound_id.empty()) {
+            std::string old = p->outbound_id;
+            b2b_detach_outbound(p);
+            app.agent->end_call(old);
+        }
+        const sipgw::PbxQueue *q = app.store.find_queue(p->queue_name);
+        int left = q ? q->timeout_seconds : 60;
+        if (p->queue_start)
+            left -= (int)(time(NULL) - p->queue_start);
+        if (left < 5) left = 5;
+        app.media.start_moh(p->inbound_id, left, false);
+        pbx_queue_retry(p->inbound_id);
+        return;
+    }
 
     CfTargets t = cf_for(p->current_ext);
     std::cout << "\n[PBX] no answer from " << p->current_ext
@@ -661,6 +846,16 @@ static void pbx_no_answer_expired(std::string inbound_id) {
 
 // Decide which forward applies to a failure response from the endpoint.
 static void pbx_on_outbound_failure(B2BPair *p, uint32_t code) {
+    if (p->in_queue) {
+        std::cout << "\n[QUEUE] member failed " << code << std::flush;
+        if (!p->outbound_id.empty()) {
+            std::string old = p->outbound_id;
+            b2b_detach_outbound(p);
+            app.agent->end_call(old);
+        }
+        pbx_queue_retry(p->inbound_id);
+        return;
+    }
     CfTargets t = cf_for(p->current_ext);
     bool busy = (code == 486 || code == 600 || code == 603);
     const std::string &target = busy ? t.cfb : t.cfun;
@@ -678,7 +873,12 @@ static bool pbx_handle_failure_code(const std::string &call_id, uint32_t code) {
     std::map<std::string, B2BPair*>::iterator bit = app.b2b_by_id.find(call_id);
     if (bit == app.b2b_by_id.end()) return false;
     B2BPair *p = bit->second;
-    if (call_id != p->outbound_id || p->answered || p->current_ext.empty())
+    if (call_id != p->outbound_id) return false;
+    if (p->in_queue) {
+        pbx_on_outbound_failure(p, code);
+        return true;
+    }
+    if (p->answered || p->current_ext.empty())
         return false;
     pbx_on_outbound_failure(p, code);
     return true;
@@ -841,6 +1041,7 @@ public:
                     p->original_called = user;
                     p->visited.push_back(user);
                     app.b2b_by_id[call_id] = p;
+                    pbx_cdr_start(p);
                     if (rr.extension && rr.extension->record_calls)
                         app.media.start_recording(call_id, rr.extension->tenant_id,
                                                   caller, user);
@@ -917,6 +1118,28 @@ public:
                           << " did=" << rr.matched_did << std::flush;
                 app.media.start_ivr(call_id, m ? m->tenant_id : 1, rr.ivr_name,
                                     m ? m->timeout_seconds : 12, true);
+                pbx_cdr_start(p);
+                return;
+            }
+            else if (rr.kind == sipgw::RouteResult::QUEUE) {
+                std::string caller = br_str(remote_uri.user);
+                if (caller.empty()) caller = "anonymous";
+                B2BPair *p = new B2BPair();
+                p->inbound_id = call_id;
+                p->caller = caller;
+                p->original_called = user;
+                p->queue_name = rr.queue_name;
+                p->answered = true;
+                p->in_queue = true;
+                p->queue_start = time(NULL);
+                app.b2b_by_id[call_id] = p;
+                const sipgw::PbxQueue *q = app.store.find_queue(rr.queue_name);
+                int to = q ? q->timeout_seconds : 60;
+                std::cout << "\n[QUEUE] " << call_id << " queue=" << rr.queue_name
+                          << std::flush;
+                app.media.start_moh(call_id, to, true);
+                pbx_cdr_start(p);
+                pbx_queue_ring(p);
                 return;
             }
             else if (rr.kind == sipgw::RouteResult::VOICEBOT) {
@@ -944,6 +1167,7 @@ public:
                 p->caller = cli;
                 p->original_called = user;
                 app.b2b_by_id[call_id] = p;
+                pbx_cdr_start(p);
                 if (caller_ext->record_calls)
                     app.media.start_recording(call_id, caller_ext->tenant_id,
                                               cli, user);
@@ -1009,6 +1233,15 @@ public:
         }
     }
 
+    virtual void incoming_refer(const std::string &call_id,
+                                const std::string &refer_to) {
+        std::string dest = refer_to_user(refer_to);
+        std::cout << "\n[XFER] REFER on " << call_id << " dest=" << dest
+                  << std::flush;
+        if (!pbx_blind_transfer(call_id, dest))
+            std::cerr << "\n[XFER] transfer failed" << std::flush;
+    }
+
     virtual void proceeding_status(const std::string &call_id, uint32_t code) {
         std::cout << "\n[CALL] proceeding " << call_id << " code=" << code
                   << std::flush;
@@ -1055,6 +1288,10 @@ public:
         if (bit != app.b2b_by_id.end()) {
             B2BPair *p = bit->second;
             if (call_id == p->outbound_id) {
+                if (p->in_queue) {
+                    app.media.stop_app(p->inbound_id);
+                    p->in_queue = false;
+                }
                 if (p->no_answer_timer) p->no_answer_timer->cancel();
                 EndPoint inj_out = agent->app_inject_rtp_end_point(p->outbound_id);
                 if (inj_out.port() != 0)
@@ -1082,6 +1319,19 @@ public:
         std::cout << "\n[CALL] ended " << call_id << " cause=" << cause
                   << " " << reason << std::flush;
         app.media.on_call_ended(call_id);
+
+        std::map<std::string, B2BPair*>::iterator qit = app.b2b_by_id.find(call_id);
+        if (qit != app.b2b_by_id.end()) {
+            B2BPair *qp = qit->second;
+            if (qp->in_queue && call_id == qp->outbound_id) {
+                b2b_detach_outbound(qp);
+                pbx_queue_retry(qp->inbound_id);
+                return;
+            }
+            const char *disp = qp->answered ? "answered" : "noanswer";
+            pbx_cdr_end(qp->inbound_id, disp);
+            qp->cdr_open = false;
+        }
 
         std::map<std::string, std::string>::iterator pit = app.b2b_peer.find(call_id);
         if (pit != app.b2b_peer.end()) {
@@ -1451,6 +1701,10 @@ static void pbx_qualify_tick() {
 static void on_rtp_tap(const std::string &call_id, int direction,
                        const uint8_t *payload, size_t len, uint8_t pt) {
     app.media.on_rtp(call_id, direction, payload, len, pt);
+    if (app.media.has_app(call_id)) return;
+    char digit = 0;
+    if (app.media.dtmf_digit(call_id, pt, payload, len, digit))
+        pbx_on_feature_dtmf(call_id, digit);
 }
 
 static void expire_tick() {

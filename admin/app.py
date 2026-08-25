@@ -172,7 +172,7 @@ def list_dids(tenant_id: Optional[int] = None, authorization: Optional[str] = He
 @app.post("/api/dids")
 def create_did(body: DidIn, authorization: Optional[str] = Header(None)):
     auth(authorization)
-    if body.destination_type not in ("extension", "application", "provider", "voicemail", "voicebot", "ivr"):
+    if body.destination_type not in ("extension", "application", "provider", "voicemail", "voicebot", "ivr", "queue"):
         raise HTTPException(400, "bad destination_type")
     with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
@@ -361,3 +361,64 @@ def create_ivr(body: IvrIn, authorization: Optional[str] = Header(None)):
             )
         c.commit()
         return dict(menu)
+
+
+@app.get("/api/cdr")
+def list_cdr(limit: int = 50, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT cdr_id, call_id, caller, callee, started_at, ended_at, "
+            "duration_sec, disposition FROM pbx_cdr "
+            "ORDER BY started_at DESC LIMIT %s",
+            (min(max(limit, 1), 200),),
+        )
+        return list(cur.fetchall())
+
+
+@app.get("/api/recordings")
+def list_recordings(limit: int = 50, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT recording_id, call_id, caller, callee, audio_path, duration_sec, created_at "
+            "FROM pbx_recording ORDER BY created_at DESC LIMIT %s",
+            (min(max(limit, 1), 200),),
+        )
+        return list(cur.fetchall())
+
+
+@app.get("/api/bindings")
+def list_bindings(authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT aor, transport, source_ip, source_port, user_agent, expires_at "
+            "FROM pbx_binding WHERE expires_at > now() ORDER BY aor"
+        )
+        return list(cur.fetchall())
+
+
+@app.get("/api/queues")
+def list_queues(authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """SELECT q.queue_id, q.name, q.timeout_seconds, q.overflow_dest,
+                      q.ring_seconds, m.extension
+               FROM pbx_queue q
+               LEFT JOIN pbx_queue_member m ON m.queue_id = q.queue_id
+               ORDER BY q.name, m.extension"""
+        )
+        return list(cur.fetchall())
+
+
+@app.get("/api/holidays")
+def list_holidays(authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT holiday_id, tenant_id, holiday_date, name FROM pbx_holiday "
+            "ORDER BY holiday_date"
+        )
+        return list(cur.fetchall())

@@ -1497,6 +1497,34 @@ public :
         write_header("Content-Length", "0");
         write_crlf();
     }
+
+    void write_method_response(
+        unsigned int code,
+        const char *phrase,
+        const char *method,
+        const SIPURI &to_uri,
+        const SIPURI &from_uri,
+        const ByteRange &to_tag,
+        const ByteRange &from_tag,
+        uint32_t via_count,
+        const ByteRange *via,
+        const ByteRange &call_id,
+        uint32_t cseq_value
+    ) {
+        using namespace misc;
+        write_response_line(code, phrase);
+        for (uint32_t i = 0; i < via_count; ++i)
+            write_header("Via", via[i]);
+        write_header("To", to_uri, to_tag);
+        write_header("From", from_uri, from_tag);
+        write_header("Call-ID", call_id);
+        write_header_name("CSeq");
+        out() << cseq_value << " " << method;
+        write_crlf();
+        write_header("Content-Length", "0");
+        write_crlf();
+    }
+
 void write_options_ok_response(
         const SIPURI &to_uri,
         const SIPURI &from_uri,

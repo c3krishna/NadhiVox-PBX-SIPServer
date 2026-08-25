@@ -82,6 +82,8 @@ echo "Importing schema..."
 run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_schema.sql"
 echo "Applying IVR / time-route migration..."
 run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_ivr.sql"
+echo "Applying holiday / queue / CDR migration..."
+run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_features.sql"
 echo "Seeding laptop extensions..."
 run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_seed_laptop.sql"
 
