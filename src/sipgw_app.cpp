@@ -1,0 +1,1464 @@
+/********************** Version >>> Q100_V2.0_R1.0  <<< ***********************/
+// sipgw_app.cpp — SIP B2BUA between Service Provider and Application / virtual SBC.
+//
+// Topology (no UNS UDP control plane):
+//
+//   Service Provider  <--- SIP + RTP --->  SIPGW  <--- SIP + RTP --->  App / Telco SBC
+//                                              ^
+//                                              | optional WSS + WebRTC
+//                                           Browser
+//
+// Run: ./sipgw_app [gateway.ini] [gw_name]
+
+#include <iostream>
+#include <string>
+#include <vector>
+#include <map>
+#include <sstream>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <srtp2/srtp.h>
+
+#include <nitro/IOService.hpp>
+#include <nitro/Timer.hpp>
+#include <nitro/UDPSocket.hpp>
+#include <telephony/SIPAgent.hpp>
+#include <telephony/IniConfigLoader.hpp>
+#include <telephony/Registrar.hpp>
+#include <telephony/RegistrationManager.hpp>
+#include <telephony/WSSignalingServer.hpp>
+#include <telephony/CallBridge.hpp>
+#include <telephony/WebRTCSDPBuilder.hpp>
+#include <telephony/RouteSelect.hpp>
+#include <telephony/PgDatabase.hpp>
+#include <telephony/PbxStore.hpp>
+#include <telephony/ExtensionRouter.hpp>
+#include <misc/Helpers.hpp>
+
+using namespace nitro;
+using namespace telephony;
+using namespace util;
+
+// ---- helpers -------------------------------------------------------------
+static std::string br_str(const ByteRange &br) {
+    return std::string((const char *)br.begin(), (const char *)br.end());
+}
+
+static std::string extract_body(const std::string &msg) {
+    size_t p = msg.find("\r\n\r\n");
+    return p == std::string::npos ? std::string() : msg.substr(p + 4);
+}
+
+static std::string raw_hdr(const std::string &raw, const char *name) {
+    return sipgw::raw_header_value(raw, name);
+}
+
+static std::string make_tag() {
+    char b[16]; snprintf(b, sizeof(b), "%08x", (unsigned)rand());
+    return b;
+}
+
+static std::string u16_str(unsigned short v) {
+    char b[16]; snprintf(b, sizeof(b), "%u", (unsigned)v); return b;
+}
+
+static bool resolve_host(const std::string &host, IPAddress &out) {
+    struct in_addr a;
+    if (inet_pton(AF_INET, host.c_str(), &a) == 1)
+        return IPAddress::parse_string(host, out);
+    struct hostent *he = gethostbyname(host.c_str());
+    if (he && he->h_addr_list[0]) {
+        char buf[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, he->h_addr_list[0], buf, sizeof(buf));
+        return IPAddress::parse_string(buf, out);
+    }
+    return false;
+}
+
+static std::string build_sip_response(const SIPRequest &req, int code,
+                                      const char *reason,
+                                      const std::string &extra_headers,
+                                      const std::string &body,
+                                      const std::string &to_tag) {
+    std::ostringstream os;
+    os << "SIP/2.0 " << code << " " << reason << "\r\n";
+    for (uint32_t i = 0; i < req.via_count; ++i)
+        os << "Via: " << br_str(req.via[i]) << "\r\n";
+    os << "From: <";
+    req.tagged_from.uri.write_without_display_name(os);
+    os << ">";
+    if (req.tagged_from.tag.begin() != req.tagged_from.tag.end())
+        os << ";tag=" << br_str(req.tagged_from.tag);
+    os << "\r\nTo: <";
+    req.tagged_to.uri.write_without_display_name(os);
+    os << ">";
+    if (req.tagged_to.tag.begin() != req.tagged_to.tag.end())
+        os << ";tag=" << br_str(req.tagged_to.tag);
+    else if (!to_tag.empty())
+        os << ";tag=" << to_tag;
+    os << "\r\nCall-ID: " << br_str(req.call_id) << "\r\n"
+       << "CSeq: " << br_str(req.cseq) << "\r\n" << extra_headers;
+    if (!body.empty()) os << "Content-Type: application/sdp\r\n";
+    os << "Content-Length: " << body.size() << "\r\n\r\n" << body;
+    return os.str();
+}
+
+static std::string build_ws_invite(const std::string &request_uri,
+                                   const std::string &from_user,
+                                   const std::string &from_host,
+                                   const std::string &to_user,
+                                   const std::string &to_host,
+                                   const std::string &call_id,
+                                   const std::string &from_tag,
+                                   const std::string &contact_host,
+                                   unsigned short contact_port,
+                                   const std::string &sdp) {
+    std::ostringstream os;
+    os << "INVITE " << request_uri << " SIP/2.0\r\n"
+       << "Via: SIP/2.0/WSS " << contact_host << ";branch=z9hG4bK"
+       << make_tag() << ";rport\r\n"
+       << "From: <sip:" << from_user << "@" << from_host
+       << ">;tag=" << from_tag << "\r\n"
+       << "To: <sip:" << to_user << "@" << to_host << ">\r\n"
+       << "Call-ID: " << call_id << "\r\n"
+       << "CSeq: 1 INVITE\r\n"
+       << "Contact: <sip:" << from_user << "@" << contact_host << ":"
+       << contact_port << ";transport=ws>\r\n"
+       << "Content-Type: application/sdp\r\n"
+       << "Content-Length: " << sdp.size() << "\r\n\r\n" << sdp;
+    return os.str();
+}
+
+static std::string build_ws_bye(const std::string &request_uri,
+                                const std::string &from, const std::string &to,
+                                const std::string &call_id, int cseq,
+                                const std::string &host) {
+    std::ostringstream os;
+    os << "BYE " << request_uri << " SIP/2.0\r\n"
+       << "Via: SIP/2.0/WSS " << host << ";branch=z9hG4bK" << make_tag()
+       << "\r\nFrom: " << from << "\r\nTo: " << to << "\r\n"
+       << "Call-ID: " << call_id << "\r\nCSeq: " << cseq
+       << " BYE\r\nContent-Length: 0\r\n\r\n";
+    return os.str();
+}
+
+static std::string build_ws_ack(const std::string &request_uri,
+                                const std::string &from, const std::string &to,
+                                const std::string &call_id,
+                                const std::string &host) {
+    std::ostringstream os;
+    os << "ACK " << request_uri << " SIP/2.0\r\n"
+       << "Via: SIP/2.0/WSS " << host << ";branch=z9hG4bK" << make_tag()
+       << "\r\nFrom: " << from << "\r\nTo: " << to << "\r\n"
+       << "Call-ID: " << call_id << "\r\nCSeq: 1 ACK\r\n"
+       << "Content-Length: 0\r\n\r\n";
+    return os.str();
+}
+
+// ---- B2BUA pair (provider <-> application/SBC) ---------------------------
+struct B2BPair {
+    std::string inbound_id;   // leg that received INVITE
+    std::string outbound_id;  // leg we dialed
+    bool answered;
+
+    // SIPGW-PBX forwarding context.
+    // Extension NAMES are stored, never PbxExtension pointers: the store
+    // swaps its maps wholesale on every refresh, so a pointer held across
+    // the life of a call would dangle. Every hop re-reads from the store,
+    // which also means a forward target edited mid-call takes effect.
+    std::string caller;                  // original calling party
+    std::string original_called;         // what the caller actually dialled
+    std::string current_ext;             // extension currently being rung
+    std::string counted_ext;             // extension whose busy counter we hold
+    std::vector<std::string> visited;    // loop guard
+    int hops;
+    Timer::Pointer no_answer_timer;
+
+    B2BPair() : answered(false), hops(0) {}
+};
+
+static const int PBX_MAX_FORWARD_HOPS = 5;
+
+// ============================================================================
+struct App {
+    IOService::Pointer io;
+    sipgw::Config cfg;
+    sipgw::Registrar *registrar;
+    SIPAgent::Pointer agent;
+    std::vector<sipgw::RegistrationManager::Pointer> reg_mgrs;
+    sipgw::WSSignalingServer *wss;
+    Timer::Pointer expiry_timer;
+
+    // SIPGW-PBX: DB-backed subscriber layer
+    sipgw::PgDatabase       *db;
+    sipgw::PbxStore          store;
+    sipgw::ExtensionRouter  *router;
+    Timer::Pointer           refresh_timer;
+    Timer::Pointer           qualify_timer;
+    unsigned int             options_cseq;
+
+    std::map<uint64_t, std::string> ws_conn_aor;
+    std::map<std::string, uint64_t> aor_ws_conn;
+    unsigned short next_webrtc_port;
+    unsigned short next_hairpin_port;
+
+    std::map<std::string, sipgw::CallBridge::Pointer> bridge_by_browser;
+    std::map<std::string, sipgw::CallBridge::Pointer> bridge_by_sip;
+
+    // SIP-SIP B2BUA: call-id -> peer call-id
+    std::map<std::string, std::string> b2b_peer;
+    std::map<std::string, B2BPair*> b2b_by_id;
+    std::map<std::string, int> ext_active;   // concurrent calls per extension
+
+    App()
+        : registrar(NULL), wss(NULL),
+          next_webrtc_port(0), next_hairpin_port(40000),
+          db(NULL), router(NULL), options_cseq(1) {}
+};
+static App app;
+
+static void b2b_unlink(const std::string &id) {
+    std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(id);
+    if (it == app.b2b_by_id.end()) return;
+    B2BPair *p = it->second;
+    if (p->no_answer_timer) p->no_answer_timer->cancel();
+    if (!p->counted_ext.empty()) {
+        std::map<std::string, int>::iterator ci =
+            app.ext_active.find(p->counted_ext);
+        if (ci != app.ext_active.end() && ci->second > 0) --ci->second;
+        p->counted_ext.clear();
+    }
+    app.b2b_by_id.erase(p->inbound_id);
+    if (!p->outbound_id.empty()) app.b2b_by_id.erase(p->outbound_id);
+    app.b2b_peer.erase(p->inbound_id);
+    if (!p->outbound_id.empty()) app.b2b_peer.erase(p->outbound_id);
+    delete p;
+}
+
+// Detach only the outbound leg, keeping the pair and the inbound leg alive.
+// This is what makes forwarding possible: the caller stays connected while
+// we abandon one destination and dial the next.
+static void b2b_detach_outbound(B2BPair *p) {
+    if (p->outbound_id.empty()) return;
+    app.b2b_by_id.erase(p->outbound_id);
+    app.b2b_peer.erase(p->outbound_id);
+    app.b2b_peer.erase(p->inbound_id);
+    p->outbound_id.clear();
+    if (!p->counted_ext.empty()) {
+        std::map<std::string, int>::iterator ci =
+            app.ext_active.find(p->counted_ext);
+        if (ci != app.ext_active.end() && ci->second > 0) --ci->second;
+        p->counted_ext.clear();
+    }
+}
+
+static void b2b_attach_outbound(B2BPair *p, const std::string &oid) {
+    p->outbound_id = oid;
+    app.b2b_by_id[oid] = p;
+    app.b2b_peer[p->inbound_id] = oid;
+    app.b2b_peer[oid] = p->inbound_id;
+}
+
+static void destroy_bridge(sipgw::CallBridge::Pointer b) {
+    if (!b) return;
+    if (!b->browser_call_id().empty())
+        app.bridge_by_browser.erase(b->browser_call_id());
+    if (!b->sip_call_id().empty())
+        app.bridge_by_sip.erase(b->sip_call_id());
+}
+
+static sipgw::CallBridge::Pointer alloc_bridge(uint64_t ws_conn) {
+    if (!app.cfg.webrtc.present) return sipgw::CallBridge::Pointer();
+    if (app.next_webrtc_port < (unsigned short)app.cfg.webrtc.rtp_port_start)
+        app.next_webrtc_port = (unsigned short)app.cfg.webrtc.rtp_port_start;
+    if (app.next_webrtc_port >= (unsigned short)app.cfg.webrtc.rtp_port_end)
+        app.next_webrtc_port = (unsigned short)app.cfg.webrtc.rtp_port_start;
+
+    unsigned short wport = app.next_webrtc_port;
+    app.next_webrtc_port = (unsigned short)(app.next_webrtc_port + 2);
+    unsigned short hport = app.next_hairpin_port++;
+
+    std::string bind_ip = app.cfg.local_media_ip.empty()
+                        ? app.cfg.local_sip_ip : app.cfg.local_media_ip;
+    sipgw::CallBridge::Pointer b =
+        new sipgw::CallBridge(app.io, app.cfg.webrtc, bind_ip, wport, hport);
+    if (!b->open()) return sipgw::CallBridge::Pointer();
+    b->set_ws_conn(ws_conn);
+    return b;
+}
+
+static bool peer_from_application(const sipgw::ApplicationPeerConfig &ap,
+                                  IPAddress &out_ip, unsigned short &out_port,
+                                  std::string &domain) {
+    std::string host = ap.outbound_host.empty() ? ap.host : ap.outbound_host;
+    out_port = ap.outbound_port ? ap.outbound_port : ap.port;
+    domain = ap.domain.empty() ? host : ap.domain;
+    return resolve_host(host, out_ip);
+}
+
+static bool peer_from_provider(const sipgw::ServiceProviderConfig &sp,
+                               IPAddress &out_ip, unsigned short &out_port,
+                               std::string &domain) {
+    std::string host = sp.outbound_proxy_host.empty()
+                     ? sp.sip_proxy_host : sp.outbound_proxy_host;
+    out_port = sp.outbound_proxy_host.empty()
+             ? sp.sip_proxy_port : sp.outbound_proxy_port;
+    domain = sp.sip_domain.empty() ? host : sp.sip_domain;
+    return resolve_host(host, out_ip);
+}
+
+static bool resolve_provider(IPAddress &out_ip, unsigned short &out_port,
+                             std::string &domain) {
+    sipgw::RouteDecision d = sipgw::select_route(app.cfg, "", "provider");
+    if (!d.ok || !d.provider) return false;
+    return peer_from_provider(*d.provider, out_ip, out_port, domain);
+}
+
+static bool resolve_application(IPAddress &out_ip, unsigned short &out_port,
+                                std::string &domain) {
+    sipgw::RouteDecision d = sipgw::select_route(app.cfg, "", "application");
+    if (!d.ok || !d.app) return false;
+    return peer_from_application(*d.app, out_ip, out_port, domain);
+}
+
+// Place outbound SIP INVITE toward a peer; RTP relay = inbound leg inject.
+static std::string dial_sip_peer(const IPAddress &peer_ip,
+                                 unsigned short peer_port,
+                                 const std::string &domain,
+                                 const std::string &called,
+                                 const std::string &caller,
+                                 const EndPoint &rtp_relay_toward_inbound) {
+    static std::string scheme = "sip";
+    static std::string called_s, caller_s, domain_s, host_s;
+    called_s = called;
+    caller_s = caller.empty() ? "sipgw" : caller;
+    domain_s = domain;
+    host_s = app.cfg.local_sip_ip;
+
+    SIPURI remote_uri(misc::string_to_bytes(scheme),
+                      misc::string_to_bytes(called_s),
+                      misc::string_to_bytes(domain_s), 0, ByteRange());
+    SIPURI local_uri(misc::string_to_bytes(scheme),
+                     misc::string_to_bytes(caller_s),
+                     misc::string_to_bytes(domain_s), 0, ByteRange());
+    SIPURI contact_uri(misc::string_to_bytes(scheme),
+                       misc::string_to_bytes(caller_s),
+                       misc::string_to_bytes(host_s), 0, ByteRange());
+
+    return app.agent->make_call(EndPoint(peer_ip, peer_port),
+                                remote_uri, local_uri,
+                                rtp_relay_toward_inbound, contact_uri);
+}
+
+// ---- SIPGW-PBX: call forwarding ------------------------------------------
+//
+// Order of evaluation for an inbound call to an extension:
+//   DND            -> treated as busy, follows cf_busy
+//   cf_unconditional -> forwarded immediately, phone is never rung
+//   no binding     -> cf_unreachable
+//   at call_limit  -> cf_busy
+//   otherwise      -> ring, arm the no-answer timer
+//
+// Then, driven by what the endpoint does:
+//   486/600/603    -> cf_busy
+//   408/480/503/other 4xx-6xx -> cf_unreachable
+//   timer expiry   -> CANCEL the leg, then cf_no_answer
+//
+// Guards: at most PBX_MAX_FORWARD_HOPS hops, and a target already visited
+// on this call is refused. Two extensions forwarding to each other is a
+// configuration people really do create by accident, and without both
+// guards it becomes an unbounded INVITE loop.
+
+struct CfTargets {
+    bool        found;
+    bool        dnd;
+    std::string cfu, cfb, cfna, cfun;
+    int         no_answer_seconds;
+    int         call_limit;
+    CfTargets() : found(false), dnd(false),
+                  no_answer_seconds(20), call_limit(0) {}
+};
+
+// Always re-read from the store; never cache a PbxExtension pointer.
+static CfTargets cf_for(const std::string &ext) {
+    CfTargets t;
+    if (!app.store.loaded()) return t;
+    const sipgw::PbxExtension *e = app.store.find_by_extension(ext);
+    if (!e) return t;
+    t.found = true;
+    t.dnd   = e->dnd;
+    t.cfu   = e->cf_unconditional;
+    t.cfb   = e->cf_busy;
+    t.cfna  = e->cf_no_answer;
+    t.cfun  = e->cf_unreachable;
+    t.no_answer_seconds = e->no_answer_seconds;
+    t.call_limit = e->call_limit;
+    return t;
+}
+
+static bool pbx_dial_target(B2BPair *p, const std::string &target);
+static bool pbx_try_forward(B2BPair *p, const std::string &target,
+                            const char *reason, bool cancel_current = true);
+static void pbx_no_answer_expired(std::string inbound_id);
+
+static void pbx_arm_no_answer(B2BPair *p, int seconds) {
+    if (seconds <= 0) return;
+    if (!p->no_answer_timer) p->no_answer_timer = new Timer(app.io);
+    p->no_answer_timer->expires_from_now(Timing::seconds(seconds));
+    p->no_answer_timer->wait(boost::bind(&pbx_no_answer_expired,
+                                         p->inbound_id));
+}
+
+static bool pbx_try_forward(B2BPair *p, const std::string &target,
+                            const char *reason, bool cancel_current)
+{
+    if (target.empty()) return false;
+    if (p->hops >= PBX_MAX_FORWARD_HOPS) {
+        std::cerr << "\n[PBX] " << reason << " to " << target
+                  << " refused: hop limit (" << PBX_MAX_FORWARD_HOPS
+                  << ") reached" << std::flush;
+        return false;
+    }
+    for (size_t i = 0; i < p->visited.size(); ++i) {
+        if (p->visited[i] == target) {
+            std::cerr << "\n[PBX] " << reason << " to " << target
+                      << " refused: forwarding loop detected" << std::flush;
+            return false;
+        }
+    }
+
+    // Abandon whatever we were ringing. Detaching before end_call() means
+    // the resulting failure/ended callbacks find no pair for that leg and
+    // therefore cannot tear down the inbound caller we are still holding.
+    if (!p->outbound_id.empty()) {
+        std::string old_leg = p->outbound_id;
+        b2b_detach_outbound(p);
+        // Only CANCEL a leg that is still alive. A leg that just returned
+        // a 4xx final is already tearing itself down, and ending it twice
+        // walks a session that has left its state machine.
+        if (cancel_current) app.agent->end_call(old_leg);
+    }
+    if (p->no_answer_timer) p->no_answer_timer->cancel();
+
+    p->hops++;
+    p->visited.push_back(target);
+    std::cout << "\n[PBX] " << reason << ": " << p->original_called
+              << " -> " << target << " (hop " << p->hops << ")" << std::flush;
+    return pbx_dial_target(p, target);
+}
+
+// Dial one destination for this call. Returns false when nothing could be
+// reached and no further forward applies -- the caller then releases.
+static bool pbx_dial_target(B2BPair *p, const std::string &target) {
+    if (!app.router || !app.store.loaded()) return false;
+
+    EndPoint inj_in = app.agent->app_inject_rtp_end_point(p->inbound_id);
+    if (inj_in.port() == 0) {
+        std::cerr << "\n[PBX] inbound RTP inject unavailable" << std::flush;
+        return false;
+    }
+
+    sipgw::RouteResult rr = app.router->route(target, "");
+
+    // ---- extension destinations, with feature evaluation ----
+    if (rr.kind == sipgw::RouteResult::EXTENSION ||
+        rr.kind == sipgw::RouteResult::EXTENSION_OFFLINE) {
+
+        std::string ext = rr.extension->extension;
+        CfTargets t = cf_for(ext);
+
+        if (t.dnd) {
+            std::cout << "\n[PBX] " << ext << " is DND" << std::flush;
+            return pbx_try_forward(p, t.cfb, "CFB(dnd)");
+        }
+        if (!t.cfu.empty())
+            return pbx_try_forward(p, t.cfu, "CFU");
+
+        if (rr.kind == sipgw::RouteResult::EXTENSION_OFFLINE) {
+            std::cout << "\n[PBX] " << ext << " has no live binding"
+                      << std::flush;
+            return pbx_try_forward(p, t.cfun, "CF-UNREACHABLE");
+        }
+        if (t.call_limit > 0 && app.ext_active[ext] >= t.call_limit) {
+            std::cout << "\n[PBX] " << ext << " at call limit ("
+                      << t.call_limit << ")" << std::flush;
+            return pbx_try_forward(p, t.cfb, "CFB(limit)");
+        }
+
+        const sipgw::ContactTarget *pick = NULL;
+        for (size_t i = 0; i < rr.targets.size(); ++i)
+            if (!rr.targets[i].is_webrtc()) { pick = &rr.targets[i]; break; }
+        if (!pick) return pbx_try_forward(p, t.cfun, "CF-UNREACHABLE");
+
+        IPAddress peer_ip;
+        if (!resolve_host(pick->host, peer_ip))
+            return pbx_try_forward(p, t.cfun, "CF-UNREACHABLE");
+
+        std::string oid = dial_sip_peer(peer_ip, pick->port, pick->host,
+                                        pick->user, p->caller, inj_in);
+        if (oid.empty())
+            return pbx_try_forward(p, t.cfun, "CF-UNREACHABLE");
+
+        b2b_attach_outbound(p, oid);
+        p->current_ext = ext;
+        p->counted_ext = ext;
+        app.ext_active[ext] += 1;
+        pbx_arm_no_answer(p, t.no_answer_seconds);
+
+        std::cout << "\n[PBX] " << p->inbound_id << " -> extension "
+                  << pick->aor << " via " << pick->host << ":" << pick->port
+                  << " (" << pick->transport << ") call=" << oid << std::flush;
+        return true;
+    }
+
+    // ---- DID mapped to a configured peer ----
+    if (rr.kind == sipgw::RouteResult::APPLICATION ||
+        rr.kind == sipgw::RouteResult::PROVIDER) {
+        bool to_app = (rr.kind == sipgw::RouteResult::APPLICATION);
+        const sipgw::ApplicationPeerConfig *ap =
+            to_app ? app.cfg.find_application(rr.peer_name) : NULL;
+        const sipgw::ServiceProviderConfig *sp =
+            to_app ? NULL : app.cfg.find_provider(rr.peer_name);
+        if (!ap && !sp) return false;
+        IPAddress peer_ip; unsigned short peer_port = 5060; std::string dom;
+        bool ok = to_app ? peer_from_application(*ap, peer_ip, peer_port, dom)
+                         : peer_from_provider(*sp, peer_ip, peer_port, dom);
+        if (!ok) return false;
+        std::string oid = dial_sip_peer(peer_ip, peer_port, dom,
+                                        target, p->caller, inj_in);
+        if (oid.empty()) return false;
+        b2b_attach_outbound(p, oid);
+        p->current_ext.clear();
+        std::cout << "\n[PBX] " << p->inbound_id << " -> "
+                  << (to_app ? "application:" : "provider:") << rr.peer_name
+                  << " call=" << oid << std::flush;
+        return true;
+    }
+
+    // ---- external number: fall back to INI provider routing ----
+    sipgw::RouteDecision d = sipgw::select_route(app.cfg, target, "provider");
+    if (!d.ok || !d.provider) return false;
+    IPAddress peer_ip; unsigned short peer_port = 5060; std::string dom;
+    if (!peer_from_provider(*d.provider, peer_ip, peer_port, dom)) return false;
+    std::string oid = dial_sip_peer(peer_ip, peer_port, dom,
+                                    target, p->caller, inj_in);
+    if (oid.empty()) return false;
+    b2b_attach_outbound(p, oid);
+    p->current_ext.clear();
+    std::cout << "\n[PBX] " << p->inbound_id << " -> external " << target
+              << " via provider:" << d.name << " call=" << oid << std::flush;
+    return true;
+}
+
+static void pbx_release_call(B2BPair *p) {
+    std::string in = p->inbound_id;
+    std::string out = p->outbound_id;
+    b2b_unlink(in);
+    if (!out.empty()) app.agent->end_call(out);
+    app.agent->end_call(in);
+}
+
+static void pbx_no_answer_expired(std::string inbound_id) {
+    std::map<std::string, B2BPair*>::iterator it =
+        app.b2b_by_id.find(inbound_id);
+    if (it == app.b2b_by_id.end()) return;
+    B2BPair *p = it->second;
+    if (p->answered) return;
+
+    CfTargets t = cf_for(p->current_ext);
+    std::cout << "\n[PBX] no answer from " << p->current_ext
+              << " after " << t.no_answer_seconds << "s" << std::flush;
+    if (!pbx_try_forward(p, t.cfna, "CFNA"))
+        pbx_release_call(p);
+}
+
+// Decide which forward applies to a failure response from the endpoint.
+static void pbx_on_outbound_failure(B2BPair *p, uint32_t code) {
+    CfTargets t = cf_for(p->current_ext);
+    bool busy = (code == 486 || code == 600 || code == 603);
+    const std::string &target = busy ? t.cfb : t.cfun;
+    const char *reason = busy ? "CFB" : "CF-UNREACHABLE";
+    if (!pbx_try_forward(p, target, reason, false))
+        pbx_release_call(p);
+}
+
+// This stack delivers final failure responses on an outgoing INVITE through
+// proceeding_status(), not outgoing_call_status() -- established from a real
+// 486 trace, where the sequence was "proceeding 486" then "ended". Both
+// callbacks are hooked so the behaviour does not depend on that detail.
+static bool pbx_handle_failure_code(const std::string &call_id, uint32_t code) {
+    if (code < 400) return false;
+    std::map<std::string, B2BPair*>::iterator bit = app.b2b_by_id.find(call_id);
+    if (bit == app.b2b_by_id.end()) return false;
+    B2BPair *p = bit->second;
+    if (call_id != p->outbound_id || p->answered || p->current_ext.empty())
+        return false;
+    pbx_on_outbound_failure(p, code);
+    return true;
+}
+
+// ---- SIPGW-PBX: dial a REGISTERED contact ---------------------------------
+// This is the path that did not exist before: an INVITE built toward a
+// location-service binding rather than a statically configured peer.
+static bool start_b2bua_to_contact(const std::string &inbound_id,
+                                   const sipgw::ContactTarget &target,
+                                   const SIPURI &remote_uri,
+                                   const std::string &caller_override = "")
+{
+    EndPoint inj_in = app.agent->app_inject_rtp_end_point(inbound_id);
+    if (inj_in.port() == 0) {
+        std::cerr << "\n[PBX] inbound RTP inject unavailable" << std::flush;
+        return false;
+    }
+
+    IPAddress peer_ip;
+    if (!resolve_host(target.host, peer_ip)) {
+        std::cerr << "\n[PBX] cannot resolve contact host " << target.host
+                  << std::flush;
+        return false;
+    }
+
+    std::string caller = caller_override.empty() ? br_str(remote_uri.user)
+                                                 : caller_override;
+    if (caller.empty()) caller = "anonymous";
+
+    // domain = the dialable host, so the request-URI matches where the
+    // packet is actually sent. Endpoints behind NAT reject a request-URI
+    // naming a domain they do not recognise.
+    std::string outbound_id = dial_sip_peer(peer_ip, target.port, target.host,
+                                            target.user, caller, inj_in);
+    if (outbound_id.empty()) return false;
+
+    B2BPair *pair = new B2BPair();
+    pair->inbound_id = inbound_id;
+    pair->outbound_id = outbound_id;
+    app.b2b_by_id[inbound_id] = pair;
+    app.b2b_by_id[outbound_id] = pair;
+    app.b2b_peer[inbound_id] = outbound_id;
+    app.b2b_peer[outbound_id] = inbound_id;
+
+    std::cout << "\n[PBX] " << inbound_id << " -> extension " << target.aor
+              << " via " << target.host << ":" << target.port
+              << " (" << target.transport << ") call=" << outbound_id
+              << std::flush;
+    return true;
+}
+
+static bool start_b2bua(const std::string &inbound_id,
+                        const SIPURI &local_uri,
+                        const SIPURI &remote_uri,
+                        bool dial_application,
+                        const std::string &called_override = "") {
+    EndPoint inj_in = app.agent->app_inject_rtp_end_point(inbound_id);
+    if (inj_in.port() == 0) {
+        std::cerr << "\n[B2BUA] inbound RTP inject unavailable" << std::flush;
+        return false;
+    }
+
+    std::string called = called_override.empty()
+                       ? br_str(local_uri.user) : called_override;
+    std::string caller = br_str(remote_uri.user);
+    if (called.empty()) called = "unknown";
+    if (caller.empty()) caller = "anonymous";
+
+    sipgw::RouteDecision route = sipgw::select_route(
+        app.cfg, called, dial_application ? "application" : "provider");
+    if (!route.ok) {
+        std::cerr << "\n[B2BUA] no route for called=" << called
+                  << " kind=" << (dial_application ? "application" : "provider")
+                  << std::flush;
+        return false;
+    }
+
+    IPAddress peer_ip;
+    unsigned short peer_port = 5060;
+    std::string domain;
+    if (route.kind == "application") {
+        if (!peer_from_application(*route.app, peer_ip, peer_port, domain))
+            return false;
+    } else {
+        if (!peer_from_provider(*route.provider, peer_ip, peer_port, domain))
+            return false;
+    }
+
+    std::string outbound_id = dial_sip_peer(peer_ip, peer_port, domain,
+                                            called, caller, inj_in);
+    if (outbound_id.empty()) return false;
+
+    B2BPair *pair = new B2BPair();
+    pair->inbound_id = inbound_id;
+    pair->outbound_id = outbound_id;
+    app.b2b_by_id[inbound_id] = pair;
+    app.b2b_by_id[outbound_id] = pair;
+    app.b2b_peer[inbound_id] = outbound_id;
+    app.b2b_peer[outbound_id] = inbound_id;
+
+    std::cout << "\n[B2BUA] " << inbound_id << " -> " << route.kind << ":"
+              << route.name << " (" << peer_ip << ":" << peer_port
+              << ") call=" << outbound_id << " called=" << called << std::flush;
+    return true;
+}
+
+// ============================================================================
+class GatewayCallback : public SIPAgentCallback {
+public:
+    SIPAgent::Pointer agent;
+
+    virtual void incoming_call(const std::string &call_id,
+                               const SIPURI &local_uri,
+                               const SIPURI &remote_uri,
+                               const EndPoint &from_end_point,
+                               int channel_id) {
+        std::string from_ip = from_end_point.ip_address().to_string();
+        std::cout << "\n[CALL] incoming sip_id=" << call_id
+                  << " ch=" << channel_id << " src=" << from_ip
+                  << " from=" << remote_uri << " to=" << local_uri << std::flush;
+
+        std::string user = br_str(local_uri.user);
+        std::string domain = br_str(local_uri.host);
+        std::string aor = user + "@" + domain;
+
+        // 0) SIPGW-PBX: DB-backed extension / DID routing.
+        //    Runs first because it is the only path that can reach a
+        //    registered endpoint. Falls through untouched when the PBX
+        //    layer is disabled or yields no match, so db_enabled=0
+        //    preserves the previous behaviour exactly.
+        if (app.router && app.store.loaded()) {
+            sipgw::RouteResult rr = app.router->route(user, domain);
+
+            if (rr.kind == sipgw::RouteResult::EXTENSION ||
+                rr.kind == sipgw::RouteResult::EXTENSION_OFFLINE) {
+
+                // A live WebRTC-only binding still belongs to the existing
+                // WSS path, which owns its own media bridge.
+                bool all_webrtc = !rr.targets.empty();
+                for (size_t i = 0; i < rr.targets.size(); ++i)
+                    if (!rr.targets[i].is_webrtc()) { all_webrtc = false; break; }
+
+                if (!all_webrtc) {
+                    if (!rr.matched_did.empty())
+                        std::cout << "\n[PBX] DID " << rr.matched_did
+                                  << " -> extension "
+                                  << rr.extension->extension << std::flush;
+
+                    std::string caller = br_str(remote_uri.user);
+                    if (caller.empty()) caller = "anonymous";
+
+                    // The pair is registered before dialling so the
+                    // no-answer timer and failure handlers can find it even
+                    // if the very first dial attempt forwards immediately.
+                    B2BPair *p = new B2BPair();
+                    p->inbound_id = call_id;
+                    p->caller = caller;
+                    p->original_called = user;
+                    p->visited.push_back(user);
+                    app.b2b_by_id[call_id] = p;
+
+                    if (!pbx_dial_target(p, user)) {
+                        b2b_unlink(call_id);
+                        agent->end_call(call_id);
+                    }
+                    return;
+                }
+                // All bindings are WebRTC -- fall through to the WSS path.
+            }
+            else if (rr.kind == sipgw::RouteResult::APPLICATION ||
+                     rr.kind == sipgw::RouteResult::PROVIDER) {
+                // DID mapped to a configured peer: honour the DB decision,
+                // but reuse the existing peer transport config from the INI.
+                bool to_app = (rr.kind == sipgw::RouteResult::APPLICATION);
+                const sipgw::ApplicationPeerConfig *ap =
+                    to_app ? app.cfg.find_application(rr.peer_name) : NULL;
+                const sipgw::ServiceProviderConfig *sp =
+                    to_app ? NULL : app.cfg.find_provider(rr.peer_name);
+                if (ap || sp) {
+                    IPAddress peer_ip; unsigned short peer_port = 5060;
+                    std::string pdomain;
+                    bool ok = to_app ? peer_from_application(*ap, peer_ip, peer_port, pdomain)
+                                     : peer_from_provider(*sp, peer_ip, peer_port, pdomain);
+                    EndPoint inj_in = agent->app_inject_rtp_end_point(call_id);
+                    if (ok && inj_in.port() != 0) {
+                        std::string caller = br_str(remote_uri.user);
+                        if (caller.empty()) caller = "anonymous";
+                        std::string oid = dial_sip_peer(peer_ip, peer_port, pdomain,
+                                                        user, caller, inj_in);
+                        if (!oid.empty()) {
+                            B2BPair *pr = new B2BPair();
+                            pr->inbound_id = call_id;
+                            pr->outbound_id = oid;
+                            app.b2b_by_id[call_id] = pr;
+                            app.b2b_by_id[oid] = pr;
+                            app.b2b_peer[call_id] = oid;
+                            app.b2b_peer[oid] = call_id;
+                            std::cout << "\n[PBX] DID " << rr.matched_did
+                                      << " -> " << (to_app ? "application:" : "provider:")
+                                      << rr.peer_name << " call=" << oid << std::flush;
+                            return;
+                        }
+                    }
+                    std::cerr << "\n[PBX] DID peer " << rr.peer_name
+                              << " unreachable -- falling back to INI routing"
+                              << std::flush;
+                } else {
+                    std::cerr << "\n[PBX] DID names unknown peer '"
+                              << rr.peer_name << "' -- falling back to INI routing"
+                              << std::flush;
+                }
+            }
+        }
+
+        // 1) Optional WebRTC browser target
+        std::vector<sipgw::Registrar::Binding> binds = app.registrar->lookup(aor);
+        uint64_t ws_conn = 0;
+        std::map<std::string, uint64_t>::iterator wit = app.aor_ws_conn.find(aor);
+        if (wit != app.aor_ws_conn.end()) ws_conn = wit->second;
+        bool webrtc_target = false;
+        for (size_t i = 0; i < binds.size(); ++i) {
+            if (binds[i].transport == "WSS" || binds[i].transport == "WS") {
+                webrtc_target = true; break;
+            }
+        }
+        if (webrtc_target && app.wss && ws_conn != 0 && app.cfg.webrtc.present) {
+            sipgw::CallBridge::Pointer b = alloc_bridge(ws_conn);
+            if (!b) { agent->end_call(call_id); return; }
+            b->set_direction(sipgw::CallBridge::CARRIER_ORIGINATED);
+            b->set_sip_call_id(call_id);
+            std::string bcid = std::string("wrtc-") + call_id;
+            b->set_browser_call_id(bcid);
+            app.bridge_by_sip[call_id] = b;
+            app.bridge_by_browser[bcid] = b;
+            std::string pub = app.cfg.local_media_ip.empty()
+                            ? app.cfg.local_sip_ip : app.cfg.local_media_ip;
+            std::string sdp = b->build_local_sdp(pub, false);
+            std::string from_user = br_str(remote_uri.user);
+            std::string from_host = br_str(remote_uri.host);
+            app.wss->send(ws_conn, build_ws_invite(
+                std::string("sip:") + user + "@" + domain,
+                from_user.empty() ? "carrier" : from_user,
+                from_host.empty() ? domain : from_host,
+                user, domain, bcid, make_tag(), pub,
+                app.cfg.local_sip_port, sdp));
+            std::cout << "\n[WebRTC] offered to WSS conn=" << ws_conn << std::flush;
+            return;
+        }
+
+        // 2) Primary: SIP B2BUA provider <-> multi application/SBC (no UNS UDP)
+        if (!app.cfg.has_applications()) {
+            std::cerr << "\n[CALL] no [application.*]/SBC peer and no WebRTC "
+                         "target — rejecting" << std::flush;
+            agent->end_call(call_id);
+            return;
+        }
+
+        const sipgw::ApplicationPeerConfig *src_app =
+            sipgw::find_application_by_source_ip(app.cfg, from_ip);
+        bool from_app = (src_app != NULL);
+        // from app  => dial provider (route by called); else dial application
+        if (!start_b2bua(call_id, local_uri, remote_uri, !from_app)) {
+            agent->end_call(call_id);
+        } else if (from_app) {
+            std::cout << "\n[B2BUA] source app=" << src_app->name << std::flush;
+        }
+    }
+
+    virtual void proceeding_status(const std::string &call_id, uint32_t code) {
+        std::cout << "\n[CALL] proceeding " << call_id << " code=" << code
+                  << std::flush;
+        if (pbx_handle_failure_code(call_id, code)) return;
+    }
+    virtual void reinvite_response_status(const std::string &call_id,
+                                          uint32_t code) {
+        std::cout << "\n[CALL] reinvite " << call_id << " code=" << code
+                  << std::flush;
+    }
+    virtual void outgoing_call_status(const std::string &call_id,
+                                      uint32_t code, const ByteRange &reason) {
+        std::cout << "\n[CALL] outgoing " << call_id << " code=" << code
+                  << " " << br_str(reason) << std::flush;
+        // Failure on outbound B2B leg → try call forwarding, else tear down
+        if (code >= 400) {
+            if (pbx_handle_failure_code(call_id, code)) return;
+            std::map<std::string, std::string>::iterator pit =
+                app.b2b_peer.find(call_id);
+            if (pit != app.b2b_peer.end()) {
+                std::string other = pit->second;
+                b2b_unlink(call_id);
+                agent->end_call(other);
+            }
+        }
+    }
+
+    virtual void call_connected(const std::string &call_id,
+                                const EndPoint &remote_rtp_end_point) {
+        std::cout << "\n[CALL] connected " << call_id
+                  << " rtp=" << remote_rtp_end_point << std::flush;
+
+        // WebRTC inject target
+        std::map<std::string, sipgw::CallBridge::Pointer>::iterator wit =
+            app.bridge_by_sip.find(call_id);
+        if (wit != app.bridge_by_sip.end()) {
+            EndPoint inj = agent->app_inject_rtp_end_point(call_id);
+            if (inj.port() != 0) wit->second->set_inject_target(inj);
+            wit->second->set_answered(true);
+        }
+
+        // B2BUA: when outbound answers, accept inbound and cross-connect RTP
+        std::map<std::string, B2BPair*>::iterator bit = app.b2b_by_id.find(call_id);
+        if (bit != app.b2b_by_id.end()) {
+            B2BPair *p = bit->second;
+            if (call_id == p->outbound_id && !p->answered) {
+                if (p->no_answer_timer) p->no_answer_timer->cancel();
+                EndPoint inj_out = agent->app_inject_rtp_end_point(p->outbound_id);
+                if (inj_out.port() != 0)
+                    agent->accept_call(p->inbound_id, inj_out);
+                p->answered = true;
+                std::cout << "\n[B2BUA] answered; cross-connected RTP "
+                          << p->inbound_id << " <-> " << p->outbound_id
+                          << std::flush;
+            }
+        }
+    }
+
+    virtual void call_ended(const std::string &call_id,
+                            const std::string &cause,
+                            const std::string &reason) {
+        std::cout << "\n[CALL] ended " << call_id << " cause=" << cause
+                  << " " << reason << std::flush;
+
+        std::map<std::string, std::string>::iterator pit = app.b2b_peer.find(call_id);
+        if (pit != app.b2b_peer.end()) {
+            std::string other = pit->second;
+            b2b_unlink(call_id);
+            agent->end_call(other);
+        }
+
+        std::map<std::string, sipgw::CallBridge::Pointer>::iterator it =
+            app.bridge_by_sip.find(call_id);
+        if (it != app.bridge_by_sip.end()) {
+            sipgw::CallBridge::Pointer b = it->second;
+            if (app.wss && b->ws_conn() != 0 && !b->browser_call_id().empty()) {
+                std::string host = app.cfg.local_sip_ip;
+                app.wss->send(b->ws_conn(),
+                    build_ws_bye("sip:end@" + host,
+                                 "<sip:gw@" + host + ">",
+                                 "<sip:agent@" + host + ">",
+                                 b->browser_call_id(), 2, host));
+            }
+            destroy_bridge(b);
+        }
+    }
+    virtual void bye_response_status(const std::string &, uint32_t) {}
+    virtual void call_release(const std::string &call_id) {
+        std::map<std::string, std::string>::iterator pit = app.b2b_peer.find(call_id);
+        if (pit != app.b2b_peer.end()) {
+            std::string other = pit->second;
+            b2b_unlink(call_id);
+            agent->end_call(other);
+        }
+        std::map<std::string, sipgw::CallBridge::Pointer>::iterator it =
+            app.bridge_by_sip.find(call_id);
+        if (it != app.bridge_by_sip.end())
+            destroy_bridge(it->second);
+    }
+    virtual void call_disconnected(const std::string &call_id,
+                                   const std::string &cause,
+                                   const std::string &text) {
+        call_ended(call_id, cause, text);
+    }
+    virtual void call_sms_notification(int) {}
+    virtual void call_email_notification(int) {}
+};
+static GatewayCallback g_callback;
+
+// ---- Registrar / REGISTER outcome ----------------------------------------
+static bool on_register(const SIPRequest &request, const ByteRange &raw,
+                        const EndPoint &from, std::string &response_out) {
+    std::string raw_msg = misc::bytes_to_string(raw);
+    sipgw::Registrar::RegisterResult r = app.registrar->process_register(
+        request,
+        sipgw::raw_header_value(raw_msg, "Authorization"),
+        sipgw::raw_header_value(raw_msg, "Contact"),
+        sipgw::raw_header_value(raw_msg, "Expires"),
+        sipgw::raw_header_value(raw_msg, "User-Agent"),
+        from.ip_address().to_string(), from.port(), "UDP");
+    std::cout << "\n[REGISTRAR] " << from << " -> " << r.code << std::flush;
+    response_out = r.response;
+    return true;
+}
+
+static void on_register_outcome(const std::string &call_id,
+                                const std::string &did, int code) {
+    std::cout << "\n[RegOutcome] call_id=" << call_id << " did=" << did
+              << " code=" << code << std::flush;
+    for (size_t i = 0; i < app.reg_mgrs.size(); ++i) {
+        if (app.reg_mgrs[i]->on_register_outcome(call_id, did, code))
+            return;
+    }
+}
+
+// ---- Optional WebRTC (browser) path --------------------------------------
+static void handle_ws_invite(uint64_t conn_id, const std::string &msg,
+                             const SIPRequest &request) {
+    std::string body = extract_body(msg);
+    if (body.empty()) {
+        app.wss->send(conn_id,
+            build_sip_response(request, 488, "Not Acceptable Here", "", "", ""));
+        return;
+    }
+    sipgw::CallBridge::Pointer b = alloc_bridge(conn_id);
+    if (!b) {
+        app.wss->send(conn_id,
+            build_sip_response(request, 500, "Server Internal Error", "", "", ""));
+        return;
+    }
+    b->set_direction(sipgw::CallBridge::BROWSER_ORIGINATED);
+    b->apply_remote_sdp(body);
+    std::string browser_cid = br_str(request.call_id);
+    b->set_browser_call_id(browser_cid);
+    app.bridge_by_browser[browser_cid] = b;
+
+    std::string to_tag = make_tag();
+    std::string pub = app.cfg.local_media_ip.empty()
+                    ? app.cfg.local_sip_ip : app.cfg.local_media_ip;
+    std::string answer = b->build_local_sdp(pub, true);
+    std::string contact = "Contact: <sip:gw@" + pub + ":" +
+        u16_str(app.cfg.local_sip_port) + ";transport=ws>\r\n";
+    app.wss->send(conn_id, build_sip_response(request, 100, "Trying", "", "", ""));
+    app.wss->send(conn_id,
+        build_sip_response(request, 200, "OK", contact, answer, to_tag));
+
+    // Prefer dialing application/SBC by called number; fall back to provider
+    std::string called = br_str(request.target_uri.user);
+    if (called.empty()) called = br_str(request.tagged_to.uri.user);
+    std::string caller = br_str(request.tagged_from.uri.user);
+    if (caller.empty()) caller = "anonymous";
+
+    sipgw::RouteDecision route =
+        sipgw::select_route(app.cfg, called, "application");
+    if (!route.ok)
+        route = sipgw::select_route(app.cfg, called, "provider");
+    if (!route.ok) {
+        std::cerr << "\n[WebRTC] no SIP peer to dial for " << called << std::flush;
+        return;
+    }
+
+    IPAddress peer_ip; unsigned short peer_port = 5060; std::string domain;
+    bool to_app = (route.kind == "application");
+    if (to_app) {
+        if (!peer_from_application(*route.app, peer_ip, peer_port, domain))
+            return;
+    } else {
+        if (!peer_from_provider(*route.provider, peer_ip, peer_port, domain))
+            return;
+    }
+
+    std::string sip_cid = dial_sip_peer(peer_ip, peer_port, domain,
+                                        called, caller, b->hairpin_end_point());
+    b->set_sip_call_id(sip_cid);
+    app.bridge_by_sip[sip_cid] = b;
+    EndPoint inj = app.agent->app_inject_rtp_end_point(sip_cid);
+    if (inj.port() != 0) b->set_inject_target(inj);
+    std::cout << "\n[WebRTC] browser -> " << route.kind << ":" << route.name
+              << " call_id=" << sip_cid << std::flush;
+}
+
+static void handle_ws_ack_or_bye(uint64_t conn_id, const std::string &msg,
+                                 const SIPRequest &request) {
+    std::string method = br_str(request.method);
+    std::string cid = br_str(request.call_id);
+    std::map<std::string, sipgw::CallBridge::Pointer>::iterator it =
+        app.bridge_by_browser.find(cid);
+    if (it == app.bridge_by_browser.end()) return;
+    sipgw::CallBridge::Pointer b = it->second;
+
+    if (method == "ACK") {
+        std::string body = extract_body(msg);
+        if (!body.empty()) b->apply_remote_sdp(body);
+        if (b->direction() == sipgw::CallBridge::CARRIER_ORIGINATED &&
+            !b->answered() && !b->sip_call_id().empty()) {
+            app.agent->accept_call(b->sip_call_id(), b->hairpin_end_point());
+            EndPoint inj = app.agent->app_inject_rtp_end_point(b->sip_call_id());
+            if (inj.port() != 0) b->set_inject_target(inj);
+            b->set_answered(true);
+        }
+        return;
+    }
+    if (method == "BYE") {
+        app.wss->send(conn_id, build_sip_response(request, 200, "OK", "", "", ""));
+        if (!b->sip_call_id().empty()) app.agent->end_call(b->sip_call_id());
+        destroy_bridge(b);
+    }
+}
+
+static void handle_ws_response(uint64_t conn_id, const std::string &msg) {
+    size_t sp1 = msg.find(' ');
+    size_t sp2 = msg.find(' ', sp1 == std::string::npos ? 0 : sp1 + 1);
+    if (sp1 == std::string::npos || sp2 == std::string::npos) return;
+    int code = atoi(msg.substr(sp1 + 1, sp2 - sp1 - 1).c_str());
+    std::string cid = raw_hdr(msg, "Call-ID");
+    if (cid.empty()) cid = raw_hdr(msg, "Call-Id");
+    std::map<std::string, sipgw::CallBridge::Pointer>::iterator it =
+        app.bridge_by_browser.find(cid);
+    if (it == app.bridge_by_browser.end()) return;
+    sipgw::CallBridge::Pointer b = it->second;
+
+    if (code >= 200 && code < 300) {
+        std::string body = extract_body(msg);
+        if (!body.empty()) b->apply_remote_sdp(body);
+        std::string host = app.cfg.local_sip_ip;
+        app.wss->send(conn_id, build_ws_ack("sip:agent@" + host,
+            raw_hdr(msg, "From"), raw_hdr(msg, "To"), cid, host));
+        if (b->direction() == sipgw::CallBridge::CARRIER_ORIGINATED &&
+            !b->answered() && !b->sip_call_id().empty()) {
+            app.agent->accept_call(b->sip_call_id(), b->hairpin_end_point());
+            EndPoint inj = app.agent->app_inject_rtp_end_point(b->sip_call_id());
+            if (inj.port() != 0) b->set_inject_target(inj);
+            b->set_answered(true);
+        }
+    } else if (code >= 400) {
+        if (!b->sip_call_id().empty()) app.agent->end_call(b->sip_call_id());
+        destroy_bridge(b);
+    }
+}
+
+static void on_ws_message(uint64_t conn_id, const std::string &msg,
+                          const std::string &ip, unsigned short port) {
+    if (msg.compare(0, 7, "SIP/2.0") == 0) {
+        handle_ws_response(conn_id, msg);
+        return;
+    }
+    SIPRequest request; SIPError err;
+    if (!parse_sip_request(misc::string_to_bytes(msg), request, err)) return;
+    std::string method = br_str(request.method);
+
+    if (method == "REGISTER") {
+        sipgw::Registrar::RegisterResult r = app.registrar->process_register(
+            request,
+            sipgw::raw_header_value(msg, "Authorization"),
+            sipgw::raw_header_value(msg, "Contact"),
+            sipgw::raw_header_value(msg, "Expires"),
+            sipgw::raw_header_value(msg, "User-Agent"),
+            ip, port, "WSS");
+        app.wss->send(conn_id, r.response);
+        if (r.code == 200) {
+            std::string aor = br_str(request.tagged_to.uri.user) + "@" +
+                              br_str(request.tagged_to.uri.host);
+            std::string expires = sipgw::raw_header_value(msg, "Expires");
+            if (expires == "0") {
+                app.ws_conn_aor.erase(conn_id);
+                app.aor_ws_conn.erase(aor);
+            } else {
+                app.ws_conn_aor[conn_id] = aor;
+                app.aor_ws_conn[aor] = conn_id;
+            }
+        }
+        return;
+    }
+    if (method == "INVITE") { handle_ws_invite(conn_id, msg, request); return; }
+    if (method == "CANCEL") {
+        std::string cid = br_str(request.call_id);
+        app.wss->send(conn_id, build_sip_response(request, 200, "OK", "", "", ""));
+        std::map<std::string, sipgw::CallBridge::Pointer>::iterator it =
+            app.bridge_by_browser.find(cid);
+        if (it != app.bridge_by_browser.end()) {
+            if (!it->second->sip_call_id().empty())
+                app.agent->end_call(it->second->sip_call_id());
+            destroy_bridge(it->second);
+        }
+        return;
+    }
+    if (method == "ACK" || method == "BYE") {
+        handle_ws_ack_or_bye(conn_id, msg, request);
+        return;
+    }
+    if (method == "OPTIONS") {
+        app.wss->send(conn_id, build_sip_response(request, 200, "OK",
+            "Allow: INVITE,ACK,BYE,CANCEL,OPTIONS,REGISTER\r\n", "", ""));
+    }
+}
+
+static void on_ws_close(uint64_t conn_id) {
+    std::map<uint64_t, std::string>::iterator it = app.ws_conn_aor.find(conn_id);
+    if (it != app.ws_conn_aor.end()) {
+        app.aor_ws_conn.erase(it->second);
+        app.ws_conn_aor.erase(it);
+    }
+    std::vector<sipgw::CallBridge::Pointer> doomed;
+    for (std::map<std::string, sipgw::CallBridge::Pointer>::iterator bi =
+             app.bridge_by_browser.begin();
+         bi != app.bridge_by_browser.end(); ++bi) {
+        if (bi->second->ws_conn() == conn_id) doomed.push_back(bi->second);
+    }
+    for (size_t i = 0; i < doomed.size(); ++i) {
+        if (!doomed[i]->sip_call_id().empty())
+            app.agent->end_call(doomed[i]->sip_call_id());
+        destroy_bridge(doomed[i]);
+    }
+}
+
+// ---- SIPGW-PBX: persist bindings asynchronously ---------------------------
+static void on_binding_change(const std::string &aor,
+                              const sipgw::Registrar::Binding &b,
+                              bool removed)
+{
+    if (!app.db || !app.db->connected() || !app.cfg.pbx_persist_bindings) return;
+
+    std::ostringstream sql;
+    if (removed) {
+        sql << "DELETE FROM pbx_binding WHERE aor = " << app.db->quote(aor);
+        if (!b.contact_uri.empty())
+            sql << " AND contact_uri = " << app.db->quote(b.contact_uri);
+    } else {
+        sql << "INSERT INTO pbx_binding (aor, contact_uri, transport, source_ip,"
+               " source_port, call_id, cseq, user_agent, expires_at, updated_at)"
+               " VALUES ("
+            << app.db->quote(aor) << ", "
+            << app.db->quote(b.contact_uri) << ", "
+            << app.db->quote(b.transport) << ", "
+            << app.db->quote(b.source_ip) << ", "
+            << (int)b.source_port << ", "
+            << app.db->quote(b.call_id) << ", "
+            << (long)b.cseq << ", "
+            << app.db->quote(b.user_agent) << ", "
+            << "to_timestamp(" << (long)b.expires_at << "), now())"
+               " ON CONFLICT (aor, contact_uri) DO UPDATE SET"
+               " transport = EXCLUDED.transport,"
+               " source_ip = EXCLUDED.source_ip,"
+               " source_port = EXCLUDED.source_port,"
+               " call_id = EXCLUDED.call_id,"
+               " cseq = EXCLUDED.cseq,"
+               " user_agent = EXCLUDED.user_agent,"
+               " expires_at = EXCLUDED.expires_at,"
+               " updated_at = now()";
+    }
+    // Fire-and-forget: registration churn must never block the event loop,
+    // and the in-memory binding is already authoritative for routing.
+    app.db->exec_async(sql.str());
+}
+
+// ---- SIPGW-PBX: refresh the subscriber cache ------------------------------
+static void pbx_refresh_tick() {
+    if (app.db && app.db->connected()) {
+        app.store.refresh(*app.db);
+        if (app.registrar)
+            app.registrar->load_extensions(app.store.all_extensions());
+    }
+    app.refresh_timer->expires_from_now(
+        Timing::seconds(app.cfg.pbx_refresh_seconds));
+    app.refresh_timer->wait(boost::bind(&pbx_refresh_tick));
+}
+
+// ---- SIPGW-PBX: OPTIONS keepalive toward registered contacts --------------
+// Two jobs at once: proves the endpoint is still alive, and refreshes the
+// NAT pinhole on the router in front of it. Without this a phone behind NAT
+// stays "registered" for the full expiry interval while being completely
+// unreachable, because the mapping the REGISTER created has already timed
+// out on the CPE.
+static void pbx_qualify_tick() {
+    if (app.router && app.store.loaded() && app.agent) {
+        std::vector<sipgw::PbxExtension> exts = app.store.all_extensions();
+        for (size_t i = 0; i < exts.size(); ++i) {
+            std::vector<sipgw::ContactTarget> t = app.router->contacts_for(exts[i]);
+            for (size_t j = 0; j < t.size(); ++j) {
+                if (t[j].is_webrtc()) continue;   // WSS liveness is the socket
+                IPAddress ip;
+                if (!resolve_host(t[j].host, ip)) continue;
+                std::ostringstream os;
+                std::string host = app.cfg.local_sip_ip;
+                os << "OPTIONS " << t[j].uri() << " SIP/2.0\r\n"
+                   << "Via: SIP/2.0/UDP " << host << ":" << app.cfg.local_sip_port
+                   << ";branch=z9hG4bK" << make_tag() << ";rport\r\n"
+                   << "Max-Forwards: 70\r\n"
+                   << "From: <sip:sipgw@" << host << ">;tag=" << make_tag() << "\r\n"
+                   << "To: <" << t[j].uri() << ">\r\n"
+                   << "Call-ID: qualify-" << make_tag() << "@" << host << "\r\n"
+                   << "CSeq: " << app.options_cseq++ << " OPTIONS\r\n"
+                   << "Contact: <sip:sipgw@" << host << ":"
+                   << app.cfg.local_sip_port << ">\r\n"
+                   << "User-Agent: SIPGW-PBX\r\n"
+                   << "Content-Length: 0\r\n\r\n";
+                app.agent->send_raw(EndPoint(ip, t[j].port), os.str());
+            }
+        }
+    }
+    app.qualify_timer->expires_from_now(
+        Timing::seconds(app.cfg.pbx_qualify_seconds));
+    app.qualify_timer->wait(boost::bind(&pbx_qualify_tick));
+}
+
+static void expire_tick() {
+    app.registrar->expire_bindings();
+    app.expiry_timer->expires_from_now(Timing::seconds(30));
+    app.expiry_timer->wait(boost::bind(&expire_tick));
+}
+
+// ============================================================================
+int main(int argc, char *argv[]) {
+    const char *ini_path = "gateway.ini";
+    std::string gw_name_filter;
+    if (argc >= 2) ini_path = argv[1];
+    if (argc >= 3) gw_name_filter = argv[2];
+    if (argc > 3 || (argc == 2 && std::string(argv[1]) == "-h")) {
+        std::cerr << "usage: sipgw_app [gateway.ini] [gw_name]\n";
+        return 1;
+    }
+
+    sipgw::IniConfigLoader loader(ini_path);
+    if (!loader.load_all(gw_name_filter, app.cfg)) {
+        std::cerr << "FATAL: INI config load failed: "
+                  << loader.last_error() << "\n";
+        return 1;
+    }
+
+    SIP_GW_TYPE = app.cfg.sip_gw_type;
+    RTP_LATCH_MODE = app.cfg.rtp_latch_mode;
+    capacity = app.cfg.capacity;
+    memset(portnumber, 0, sizeof(portnumber));
+    // Ensure UNS / dialout-RTP placeholders are inert (no control UDP peer)
+    DIALOUT_RTP_IP = "0.0.0.0";
+    DIALOUT_RTP_PORT = 0;
+    SMS_Alert = 0;
+    EMAIL_Alert = 0;
+
+    std::cout << "Config: gw=" << app.cfg.gw_name
+              << " sip=" << app.cfg.local_sip_ip << ":" << app.cfg.local_sip_port
+              << " gw_type=" << SIP_GW_TYPE
+              << " providers=" << app.cfg.providers.size()
+              << " applications=" << app.cfg.applications.size()
+              << " routes=" << app.cfg.routes.size()
+              << " webrtc=" << (app.cfg.webrtc.present ? "yes" : "no")
+              << "\n" << std::flush;
+
+    if (!app.cfg.has_applications() && !app.cfg.webrtc.present) {
+        std::cerr << "WARN: neither [application.*]/SBC nor [webrtc] enabled;"
+                     " inbound calls will be rejected\n";
+    }
+
+    srtp_init();
+
+    // The io_service must exist before anything that registers a
+    // descriptor with it -- PgDatabase does, on its first async query.
+    app.io = new IOService();
+
+    app.registrar = new sipgw::Registrar(app.cfg.registrar_default_expires,
+                                         app.cfg.registrar_min_expires);
+    if (!app.registrar->load_accounts(app.cfg.accounts)) return 1;
+
+    // ---- SIPGW-PBX: PostgreSQL subscriber layer --------------------------
+    // Blocking work is confined to this startup block. Once io->run() is
+    // entered, every database interaction goes through exec_async().
+    if (app.cfg.db_enabled) {
+        app.db = new sipgw::PgDatabase(app.io);
+        std::string dberr;
+        if (!app.db->connect(app.cfg.db_conninfo, dberr)) {
+            std::cerr << "\nFATAL: database connect failed: " << dberr
+                      << std::flush;
+            return 1;
+        }
+        if (!app.store.load(*app.db, dberr)) {
+            std::cerr << "\nFATAL: PBX config load failed: " << dberr
+                      << std::flush;
+            return 1;
+        }
+        // DB extensions replace INI [account.*] when db_enabled=1, so there
+        // is exactly one source of truth for who may register.
+        app.registrar->load_extensions(app.store.all_extensions());
+        app.registrar->set_binding_change_handler(&on_binding_change);
+        app.router = new sipgw::ExtensionRouter(app.store, *app.registrar);
+
+        // Restore surviving bindings so a restart does not black-hole every
+        // phone until its next REGISTER.
+        sipgw::PgResult br = app.db->exec_sync(
+            "SELECT aor, contact_uri, transport, source_ip, source_port, "
+            "call_id, cseq, user_agent, "
+            "EXTRACT(EPOCH FROM expires_at)::bigint AS exp_epoch "
+            "FROM pbx_binding WHERE expires_at > now()");
+        unsigned restored = 0;
+        for (int i = 0; i < br.rows(); ++i) {
+            sipgw::Registrar::Binding b;
+            b.contact_uri = br.get(i, "contact_uri");
+            b.transport   = br.get(i, "transport");
+            b.source_ip   = br.get(i, "source_ip");
+            b.source_port = (unsigned short)br.get_long(i, "source_port");
+            b.call_id     = br.get(i, "call_id");
+            b.cseq        = (unsigned int)br.get_long(i, "cseq");
+            b.user_agent  = br.get(i, "user_agent");
+            b.expires_at  = (time_t)br.get_long(i, "exp_epoch");
+            app.registrar->restore_binding(br.get(i, "aor"), b);
+            ++restored;
+        }
+        std::cout << "\nPBX: " << app.store.extension_count()
+                  << " extensions, " << app.store.did_count()
+                  << " DIDs, " << restored << " bindings restored"
+                  << std::flush;
+    }
+
+
+    IPAddress sip_ip, media_ip;
+    IPAddress::parse_string(app.cfg.local_sip_ip, sip_ip);
+    IPAddress::parse_string(app.cfg.local_media_ip.empty()
+                            ? app.cfg.local_sip_ip
+                            : app.cfg.local_media_ip, media_ip);
+
+    app.agent = new SIPAgent(app.io, sip_ip, &g_callback,
+                             app.cfg.channel_offset, app.cfg.capacity,
+                             media_ip,
+                             app.cfg.providers.empty() ? ""
+                                 : app.cfg.providers[0].pivot_number);
+    g_callback.agent = app.agent;
+    app.agent->set_register_handler(&on_register);
+    app.agent->set_register_outcome_handler(&on_register_outcome);
+
+    SIPError bind_err;
+    if (!app.agent->bind(bind_err)) {
+        std::cerr << "FATAL: SIP bind failed: " << bind_err.message() << "\n";
+        return 1;
+    }
+    std::cout << "SIP/UDP listening on " << app.cfg.local_sip_ip
+              << ":" << app.cfg.local_sip_port
+              << " (B2BUA provider <-> application/SBC)\n" << std::flush;
+
+    for (size_t i = 0; i < app.cfg.providers.size(); ++i) {
+        sipgw::RegistrationManager::Pointer m =
+            new sipgw::RegistrationManager(app.io, app.agent,
+                                           app.cfg.providers[i],
+                                           app.cfg.local_sip_ip,
+                                           app.cfg.local_sip_port);
+        m->start();
+        app.reg_mgrs.push_back(m);
+    }
+
+    if (app.cfg.webrtc.present) {
+        app.next_webrtc_port = (unsigned short)app.cfg.webrtc.rtp_port_start;
+        app.wss = new sipgw::WSSignalingServer(
+            app.io->inner(),
+            app.cfg.webrtc.ws_listen_ip, app.cfg.webrtc.ws_listen_port,
+            app.cfg.webrtc.tls_cert_path, app.cfg.webrtc.tls_key_path);
+        app.wss->set_handlers(&on_ws_message, &on_ws_close);
+        if (!app.wss->start())
+            std::cerr << "WARN: WSS disabled (listen failed)\n";
+    }
+
+    app.expiry_timer = new Timer(app.io);
+    app.expiry_timer->expires_from_now(Timing::seconds(30));
+    app.expiry_timer->wait(boost::bind(&expire_tick));
+
+    if (app.cfg.db_enabled) {
+        app.refresh_timer = new Timer(app.io);
+        app.refresh_timer->expires_from_now(
+            Timing::seconds(app.cfg.pbx_refresh_seconds));
+        app.refresh_timer->wait(boost::bind(&pbx_refresh_tick));
+
+        app.qualify_timer = new Timer(app.io);
+        app.qualify_timer->expires_from_now(
+            Timing::seconds(app.cfg.pbx_qualify_seconds));
+        app.qualify_timer->wait(boost::bind(&pbx_qualify_tick));
+    }
+
+    std::cout << "sipgw_app running (SIP B2BUA; UNS UDP removed)\n" << std::flush;
+    app.io->run();
+    return 0;
+}

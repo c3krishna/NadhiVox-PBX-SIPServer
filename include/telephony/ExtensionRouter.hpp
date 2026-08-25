@@ -1,0 +1,235 @@
+/********************** Version >>> Q100_V2.0_R1.0  <<< ***********************/
+// ExtensionRouter.hpp -- turns a called number into a concrete destination.
+//
+// THE GAP THIS CLOSES:
+//   Before this, incoming_call() consulted registrar->lookup() only to test
+//   for a WS/WSS binding, then fell through to start_b2bua(), which dials a
+//   STATICALLY CONFIGURED peer by IP. Nothing ever built an INVITE toward a
+//   registered contact. A UDP softphone could register, get its 200 OK, and
+//   never receive a call. Extension-to-extension was impossible and
+//   DID-per-extension could not work at all.
+//
+// EVALUATION ORDER (first match wins):
+//   1. bare extension           -- "1001"      -> registered contact
+//   2. DID mapped in pbx_did    -- "918041..." -> extension | app | provider
+//   3. no match                 -> caller falls back to existing INI routing
+//
+// NAT:
+//   The dialable target is built from the binding's OBSERVED source address
+//   (source_ip:source_port), not the Contact header, whenever the extension
+//   has nat_use_source_addr set. A phone behind NAT advertises a private
+//   address in Contact; honouring it sends the INVITE into a black hole.
+//   The Contact user part is preserved so the request-URI stays meaningful
+//   to the endpoint.
+
+#ifndef __SIPGW_EXTENSION_ROUTER_HPP
+#define __SIPGW_EXTENSION_ROUTER_HPP
+
+#include <string>
+#include <vector>
+#include <sstream>
+#include <cstdlib>
+#include <telephony/PbxStore.hpp>
+#include <telephony/Registrar.hpp>
+
+namespace sipgw {
+
+struct ContactTarget {
+    std::string  aor;
+    std::string  user;          // user part for the request-URI
+    std::string  host;          // dialable host (observed source when NAT'd)
+    unsigned short port;
+    std::string  transport;     // UDP | TCP | WS | WSS
+    std::string  contact_uri;   // original Contact, kept for reference/logging
+
+    ContactTarget() : port(5060) {}
+
+    bool is_webrtc() const { return transport == "WS" || transport == "WSS"; }
+
+    std::string uri() const {
+        std::ostringstream os;
+        os << "sip:" << user << "@" << host;
+        if (port && port != 5060) os << ":" << port;
+        return os.str();
+    }
+};
+
+struct RouteResult {
+    enum Kind {
+        NONE,           // no PBX route -- caller should fall back to INI routing
+        EXTENSION,      // ring registered contacts
+        EXTENSION_OFFLINE,  // extension exists but has no live binding
+        APPLICATION,    // named [application.*] peer
+        PROVIDER,       // named [provider.*] peer
+        VOICEMAIL       // Phase 2
+    };
+
+    Kind kind;
+    const PbxExtension *extension;      // set for EXTENSION / EXTENSION_OFFLINE
+    std::string peer_name;              // set for APPLICATION / PROVIDER
+    std::string mailbox;                // set for VOICEMAIL
+    std::vector<ContactTarget> targets; // set for EXTENSION
+    std::string matched_did;            // non-empty when a DID rule matched
+
+    RouteResult() : kind(NONE), extension(NULL) {}
+};
+
+class ExtensionRouter {
+public:
+    ExtensionRouter(const PbxStore &store, Registrar &registrar)
+        : store_(store), registrar_(registrar) {}
+
+    // -----------------------------------------------------------------
+    // Main entry. 'called' is the user part of the request-URI / To.
+    // 'domain' is the host part, used only to disambiguate AoRs.
+    // -----------------------------------------------------------------
+    RouteResult route(const std::string &called, const std::string &domain) const {
+        RouteResult r;
+        if (called.empty()) return r;
+
+        // 1. Direct extension dial ------------------------------------
+        const PbxExtension *e = NULL;
+        if (!domain.empty()) e = store_.find_by_aor(called + "@" + domain);
+        if (!e) e = store_.find_by_extension(called);
+        if (e) return build_extension_result(*e);
+
+        // 2. DID mapping ----------------------------------------------
+        const PbxDid *d = store_.find_did(called);
+        if (d) {
+            r.matched_did = d->did;
+            if (d->destination_type == "extension") {
+                const PbxExtension *de = store_.find_by_extension(d->destination);
+                if (de) {
+                    RouteResult er = build_extension_result(*de);
+                    er.matched_did = d->did;
+                    return er;
+                }
+                // DID points at an extension that no longer exists. Say so
+                // rather than silently leaking the call to the default peer.
+                r.kind = RouteResult::NONE;
+                return r;
+            }
+            if (d->destination_type == "application") {
+                r.kind = RouteResult::APPLICATION;
+                r.peer_name = d->destination;
+                return r;
+            }
+            if (d->destination_type == "provider") {
+                r.kind = RouteResult::PROVIDER;
+                r.peer_name = d->destination;
+                return r;
+            }
+            if (d->destination_type == "voicemail") {
+                r.kind = RouteResult::VOICEMAIL;
+                r.mailbox = d->destination;
+                return r;
+            }
+        }
+
+        // 3. Nothing matched -- INI routing still owns this call.
+        return r;
+    }
+
+    // Is this caller one of our own registered extensions? Used to decide
+    // whether an outbound call is an internal subscriber (apply CLI, permit
+    // checks) or a trunk peer.
+    const PbxExtension *identify_caller(const std::string &user,
+                                        const std::string &domain) const {
+        if (user.empty()) return NULL;
+        const PbxExtension *e = NULL;
+        if (!domain.empty()) e = store_.find_by_aor(user + "@" + domain);
+        if (!e) e = store_.find_by_extension(user);
+        return e;
+    }
+
+    // Exposed for the qualify (OPTIONS keepalive) timer.
+    std::vector<ContactTarget> contacts_for(const PbxExtension &e) const {
+        return build_targets(e);
+    }
+
+private:
+    RouteResult build_extension_result(const PbxExtension &e) const {
+        RouteResult r;
+        r.extension = &e;
+        r.targets = build_targets(e);
+        r.kind = r.targets.empty() ? RouteResult::EXTENSION_OFFLINE
+                                   : RouteResult::EXTENSION;
+        return r;
+    }
+
+    std::vector<ContactTarget> build_targets(const PbxExtension &e) const {
+        std::vector<ContactTarget> out;
+        std::vector<Registrar::Binding> binds = registrar_.lookup(e.aor());
+        for (size_t i = 0; i < binds.size(); ++i) {
+            const Registrar::Binding &b = binds[i];
+            ContactTarget t;
+            t.aor         = e.aor();
+            t.transport   = b.transport;
+            t.contact_uri = b.contact_uri;
+            t.user        = uri_user(b.contact_uri);
+            if (t.user.empty()) t.user = e.extension;
+
+            if (e.nat_use_source_addr && !b.source_ip.empty()) {
+                t.host = b.source_ip;
+                t.port = b.source_port ? b.source_port : 5060;
+            } else {
+                t.host = uri_host(b.contact_uri);
+                t.port = uri_port(b.contact_uri);
+                if (t.host.empty()) {
+                    t.host = b.source_ip;
+                    t.port = b.source_port ? b.source_port : 5060;
+                }
+            }
+            if (t.host.empty()) continue;
+            out.push_back(t);
+        }
+        return out;
+    }
+
+    // ---- minimal SIP URI field extraction ---------------------------
+    // Contact values reach us as raw text; this pulls out user/host/port
+    // without dragging in the full parser (which wants a ByteRange owned
+    // by a live buffer).
+    static std::string strip_uri(const std::string &c) {
+        std::string s = c;
+        size_t a = s.find('<');
+        size_t b = s.find('>');
+        if (a != std::string::npos && b != std::string::npos && b > a)
+            s = s.substr(a + 1, b - a - 1);
+        size_t sc = s.find(';');
+        if (sc != std::string::npos) s = s.substr(0, sc);
+        size_t colon = s.find(':');
+        if (colon != std::string::npos &&
+            (s.compare(0, colon, "sip") == 0 || s.compare(0, colon, "sips") == 0))
+            s = s.substr(colon + 1);
+        return s;
+    }
+    static std::string uri_user(const std::string &c) {
+        std::string s = strip_uri(c);
+        size_t at = s.find('@');
+        return at == std::string::npos ? std::string() : s.substr(0, at);
+    }
+    static std::string uri_host(const std::string &c) {
+        std::string s = strip_uri(c);
+        size_t at = s.find('@');
+        if (at != std::string::npos) s = s.substr(at + 1);
+        size_t colon = s.rfind(':');
+        return colon == std::string::npos ? s : s.substr(0, colon);
+    }
+    static unsigned short uri_port(const std::string &c) {
+        std::string s = strip_uri(c);
+        size_t at = s.find('@');
+        if (at != std::string::npos) s = s.substr(at + 1);
+        size_t colon = s.rfind(':');
+        if (colon == std::string::npos) return 5060;
+        unsigned long p = strtoul(s.c_str() + colon + 1, NULL, 10);
+        return p ? (unsigned short)p : 5060;
+    }
+
+    const PbxStore &store_;
+    Registrar &registrar_;
+};
+
+} // namespace sipgw
+
+#endif // __SIPGW_EXTENSION_ROUTER_HPP
