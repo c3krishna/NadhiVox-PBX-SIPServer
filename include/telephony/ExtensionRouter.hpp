@@ -62,7 +62,8 @@ struct RouteResult {
         APPLICATION,    // named [application.*] peer
         PROVIDER,       // named [provider.*] peer
         VOICEMAIL,
-        VOICEBOT
+        VOICEBOT,
+        IVR
     };
 
     Kind kind;
@@ -70,6 +71,7 @@ struct RouteResult {
     std::string peer_name;              // set for APPLICATION / PROVIDER
     std::string mailbox;                // set for VOICEMAIL
     std::string bot_name;               // set for VOICEBOT
+    std::string ivr_name;               // set for IVR
     std::vector<ContactTarget> targets; // set for EXTENSION
     std::string matched_did;            // non-empty when a DID rule matched
 
@@ -108,38 +110,14 @@ public:
             bool to_ok = d->match_to.empty() || d->match_to == called;
             if (from_ok && to_ok) {
             r.matched_did = d->did;
-            if (d->destination_type == "extension") {
-                const PbxExtension *de = store_.find_by_extension(d->destination);
-                if (de) {
-                    RouteResult er = build_extension_result(*de);
-                    er.matched_did = d->did;
-                    return er;
-                }
-                // DID points at an extension that no longer exists. Say so
-                // rather than silently leaking the call to the default peer.
-                r.kind = RouteResult::NONE;
-                return r;
+            std::string dtype = d->destination_type;
+            std::string dest = d->destination;
+            const PbxTimeRoute *tr = store_.find_active_time_route(d->did);
+            if (tr) {
+                dtype = tr->dest_type;
+                dest = tr->dest;
             }
-            if (d->destination_type == "application") {
-                r.kind = RouteResult::APPLICATION;
-                r.peer_name = d->destination;
-                return r;
-            }
-            if (d->destination_type == "provider") {
-                r.kind = RouteResult::PROVIDER;
-                r.peer_name = d->destination;
-                return r;
-            }
-            if (d->destination_type == "voicemail") {
-                r.kind = RouteResult::VOICEMAIL;
-                r.mailbox = d->destination;
-                return r;
-            }
-            if (d->destination_type == "voicebot") {
-                r.kind = RouteResult::VOICEBOT;
-                r.bot_name = d->destination;
-                return r;
-            }
+            return apply_destination(dtype, dest, d->did);
             } // from_ok && to_ok
         }
 
@@ -172,6 +150,53 @@ public:
     }
 
 private:
+    RouteResult apply_destination(const std::string &dtype,
+                                  const std::string &dest,
+                                  const std::string &matched_did) const {
+        RouteResult r;
+        r.matched_did = matched_did;
+        if (dtype == "extension") {
+            const PbxExtension *de = store_.find_by_extension(dest);
+            if (de) {
+                RouteResult er = build_extension_result(*de);
+                er.matched_did = matched_did;
+                return er;
+            }
+            r.kind = RouteResult::NONE;
+            return r;
+        }
+        if (dtype == "application") {
+            r.kind = RouteResult::APPLICATION;
+            r.peer_name = dest;
+            return r;
+        }
+        if (dtype == "provider") {
+            r.kind = RouteResult::PROVIDER;
+            r.peer_name = dest;
+            return r;
+        }
+        if (dtype == "voicemail") {
+            r.kind = RouteResult::VOICEMAIL;
+            r.mailbox = dest;
+            return r;
+        }
+        if (dtype == "voicebot") {
+            r.kind = RouteResult::VOICEBOT;
+            r.bot_name = dest;
+            return r;
+        }
+        if (dtype == "ivr") {
+            const PbxIvrMenu *m = store_.find_ivr(dest);
+            if (m && !m->is_open_now() && !m->closed_dest.empty())
+                return apply_destination(m->closed_dest_type, m->closed_dest,
+                                         matched_did);
+            r.kind = RouteResult::IVR;
+            r.ivr_name = dest;
+            return r;
+        }
+        return r;
+    }
+
     RouteResult build_extension_result(const PbxExtension &e) const {
         RouteResult r;
         r.extension = &e;

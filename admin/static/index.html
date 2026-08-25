@@ -30,6 +30,7 @@ nav a{color:#90cdf4;margin-right:12px}
     <a href="#dids">DIDs</a>
     <a href="#trunks">Trunks</a>
     <a href="#bots">Voicebots</a>
+    <a href="#ivr">IVR</a>
     <a href="#settings">SIP log</a>
   </nav>
   <div id="tokenbar">Token <input id="tok" type="password" value="changeme" style="width:140px"/></div>
@@ -67,6 +68,7 @@ nav a{color:#90cdf4;margin-right:12px}
       <select id="d_type">
         <option>extension</option><option>application</option>
         <option>provider</option><option>voicemail</option><option>voicebot</option>
+        <option>ivr</option>
       </select></div>
     <div><label>Destination</label><input id="d_dest"/></div>
     <div><label>Match From</label><input id="d_from"/></div>
@@ -108,6 +110,11 @@ nav a{color:#90cdf4;margin-right:12px}
   <button onclick="createBot()">Create voicebot</button>
   <div id="b_list"></div>
 </section>
+<section id="ivr">
+  <h2>Auto-attendant (IVR)</h2>
+  <p style="color:#9aa7b8;font-size:13px">Seeded menu <code>main</code>: press 1 → 1001, 2 → 1002, 3 → voicemail 1003. Dial 0 internally or DID 918041999800.</p>
+  <div id="i_list"></div>
+</section>
 <section id="settings">
   <h2>Gateway SIP log / debug</h2>
   <label><input type="checkbox" id="s_log" checked/> SIP log</label>
@@ -136,6 +143,7 @@ async function refresh(){
     table(document.getElementById('d_list'), await api('/api/dids'));
     table(document.getElementById('k_list'), await api('/api/trunks'));
     table(document.getElementById('b_list'), await api('/api/voicebots'));
+    table(document.getElementById('i_list'), await api('/api/ivr'));
     const s = await api('/api/settings');
     document.getElementById('s_log').checked = !!s.sip_log_enabled;
     document.getElementById('s_dbg').checked = !!s.sip_debug;

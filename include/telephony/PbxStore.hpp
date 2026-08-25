@@ -17,6 +17,7 @@
 #include <vector>
 #include <iostream>
 #include <cstdio>
+#include <ctime>
 #include <openssl/evp.h>
 #include <boost/bind.hpp>
 #include <telephony/PgDatabase.hpp>
@@ -76,7 +77,7 @@ struct PbxDid {
     long        did_id;
     int         tenant_id;
     std::string did;
-    std::string destination_type;   // extension|application|provider|voicemail|voicebot
+    std::string destination_type;   // extension|application|provider|voicemail|voicebot|ivr
     std::string destination;
     std::string match_from;
     std::string match_to;
@@ -104,6 +105,63 @@ struct PbxVoicebot {
     bool        enabled;
     PbxVoicebot() : bot_id(0), tenant_id(0), enabled(false) {}
 };
+
+struct PbxIvrOption {
+    char        digit;
+    std::string dest_type;   // extension|voicemail|ivr|application|provider
+    std::string dest;
+    PbxIvrOption() : digit(0) {}
+};
+
+struct PbxIvrMenu {
+    long        menu_id;
+    int         tenant_id;
+    std::string name;
+    int         timeout_seconds;
+    std::string timeout_dest_type, timeout_dest;
+    int         dow_mask, start_minute, end_minute;
+    std::string closed_dest_type, closed_dest;
+    std::vector<PbxIvrOption> options;
+
+    PbxIvrMenu()
+        : menu_id(0), tenant_id(0), timeout_seconds(12),
+          dow_mask(127), start_minute(0), end_minute(0) {}
+
+    const PbxIvrOption *option_for(char d) const {
+        for (size_t i = 0; i < options.size(); ++i)
+            if (options[i].digit == d) return &options[i];
+        return NULL;
+    }
+
+    bool is_open_now() const;
+};
+
+struct PbxTimeRoute {
+    std::string match_did;
+    int         dow_mask, start_minute, end_minute, priority;
+    std::string dest_type, dest;
+    PbxTimeRoute()
+        : dow_mask(127), start_minute(0), end_minute(1440), priority(0) {}
+};
+
+// Local clock window. dow_mask bit0=Sun .. bit6=Sat. start==end means
+// the window is ignored (always matches the day bits).
+inline bool pbx_time_window_hit(int dow_mask, int start_minute, int end_minute) {
+    time_t now = time(NULL);
+    struct tm t;
+    localtime_r(&now, &t);
+    int mask = dow_mask ? dow_mask : 127;
+    if ((mask & (1 << t.tm_wday)) == 0) return false;
+    if (start_minute == end_minute) return true;
+    int mins = t.tm_hour * 60 + t.tm_min;
+    if (start_minute < end_minute)
+        return mins >= start_minute && mins < end_minute;
+    return mins >= start_minute || mins < end_minute;
+}
+
+inline bool PbxIvrMenu::is_open_now() const {
+    return pbx_time_window_hit(dow_mask ? dow_mask : 127, start_minute, end_minute);
+}
 
 struct PbxGwSettings {
     bool sip_log, sip_debug;
@@ -143,6 +201,14 @@ public:
         load_bots(bot);
         load_settings(set);
         load_trunks(trk);
+        PgResult ivr = db.exec_sync(ivr_sql());
+        if (ivr.ok()) load_ivr(ivr);
+        else
+            std::cerr << "\n[PbxStore] pbx_ivr_menu not loaded: " << ivr.error()
+                      << " -- auto-attendant disabled until schema is applied"
+                      << std::flush;
+        PgResult tro = db.exec_sync(time_sql());
+        if (tro.ok()) load_time_routes(tro);
         loaded_ = true;
         return true;
     }
@@ -191,6 +257,21 @@ public:
         for (size_t i = 0; i < bots_.size(); ++i)
             if (bots_[i].name == name) return &bots_[i];
         return NULL;
+    }
+    const PbxIvrMenu *find_ivr(const std::string &name) const {
+        std::map<std::string, PbxIvrMenu>::const_iterator i = ivr_by_name_.find(name);
+        return i == ivr_by_name_.end() ? NULL : &i->second;
+    }
+    const PbxTimeRoute *find_active_time_route(const std::string &did) const {
+        const PbxTimeRoute *best = NULL;
+        for (size_t i = 0; i < time_routes_.size(); ++i) {
+            const PbxTimeRoute &r = time_routes_[i];
+            if (!r.match_did.empty() && r.match_did != did) continue;
+            if (!pbx_time_window_hit(r.dow_mask, r.start_minute, r.end_minute))
+                continue;
+            if (!best || r.priority > best->priority) best = &r;
+        }
+        return best;
     }
     const PbxGwSettings &settings() const { return settings_; }
     const std::vector<PbxVoicebot> &voicebots() const { return bots_; }
@@ -261,6 +342,22 @@ private:
                "auth_username, auth_password, auth_realm, register_expires, "
                "pivot_number, profile, codec_prefs, register_dids, enabled "
                "FROM pbx_sip_trunk WHERE enabled = TRUE ORDER BY trunk_id";
+    }
+    static const char *ivr_sql() {
+        return "SELECT m.menu_id, m.tenant_id, m.name, m.timeout_seconds, "
+               "m.timeout_dest_type, m.timeout_dest, m.dow_mask, "
+               "m.start_minute, m.end_minute, m.closed_dest_type, m.closed_dest, "
+               "COALESCE(o.digit,'') AS digit, "
+               "COALESCE(o.dest_type,'') AS opt_dest_type, "
+               "COALESCE(o.destination,'') AS opt_dest "
+               "FROM pbx_ivr_menu m "
+               "LEFT JOIN pbx_ivr_option o ON o.menu_id = m.menu_id "
+               "WHERE m.enabled = TRUE";
+    }
+    static const char *time_sql() {
+        return "SELECT match_did, dow_mask, start_minute, end_minute, "
+               "dest_type, dest, priority FROM pbx_time_route "
+               "WHERE enabled = TRUE ORDER BY priority DESC";
     }
 
     static std::string tenant_key(int tid, const std::string &ext) {
@@ -339,10 +436,11 @@ private:
         }
         pending_ext_ = ext;
         db.exec_async(did_sql(),
-                      boost::bind(&PbxStore::on_dids, this, _1));
+                      boost::bind(&PbxStore::on_dids, this,
+                                  boost::ref(db), _1));
     }
 
-    void on_dids(const PgResult &did) {
+    void on_dids(PgDatabase &db, const PgResult &did) {
         if (!did.ok()) {
             std::cerr << "\n[PbxStore] refresh: did query failed ("
                       << did.error() << ") -- keeping previous snapshot"
@@ -359,6 +457,19 @@ private:
         by_ext_tenant_.swap(by_ext_tenant);
         by_did_.swap(by_did);
         loaded_ = true;
+        db.exec_async(ivr_sql(),
+                      boost::bind(&PbxStore::on_ivr, this,
+                                  boost::ref(db), _1));
+    }
+
+    void on_ivr(PgDatabase &db, const PgResult &ivr) {
+        if (ivr.ok()) load_ivr(ivr);
+        db.exec_async(time_sql(),
+                      boost::bind(&PbxStore::on_time_routes, this, _1));
+    }
+
+    void on_time_routes(const PgResult &r) {
+        if (r.ok()) load_time_routes(r);
     }
 
     void load_tenants(const PgResult &r) {
@@ -435,6 +546,53 @@ private:
         }
     }
 
+    void load_ivr(const PgResult &r) {
+        ivr_by_name_.clear();
+        if (!r.ok()) return;
+        for (int i = 0; i < r.rows(); ++i) {
+            std::string name = r.get(i, "name");
+            if (name.empty()) continue;
+            PbxIvrMenu &m = ivr_by_name_[name];
+            if (m.name.empty()) {
+                m.menu_id = r.get_long(i, "menu_id");
+                m.tenant_id = (int)r.get_long(i, "tenant_id");
+                m.name = name;
+                m.timeout_seconds = (int)r.get_long(i, "timeout_seconds");
+                if (m.timeout_seconds <= 0) m.timeout_seconds = 12;
+                m.timeout_dest_type = r.get(i, "timeout_dest_type");
+                m.timeout_dest = r.get(i, "timeout_dest");
+                m.dow_mask = (int)r.get_long(i, "dow_mask");
+                m.start_minute = (int)r.get_long(i, "start_minute");
+                m.end_minute = (int)r.get_long(i, "end_minute");
+                m.closed_dest_type = r.get(i, "closed_dest_type");
+                m.closed_dest = r.get(i, "closed_dest");
+            }
+            std::string digit = r.get(i, "digit");
+            if (digit.empty()) continue;
+            PbxIvrOption o;
+            o.digit = digit[0];
+            o.dest_type = r.get(i, "opt_dest_type");
+            o.dest = r.get(i, "opt_dest");
+            m.options.push_back(o);
+        }
+    }
+
+    void load_time_routes(const PgResult &r) {
+        time_routes_.clear();
+        if (!r.ok()) return;
+        for (int i = 0; i < r.rows(); ++i) {
+            PbxTimeRoute t;
+            t.match_did = r.get(i, "match_did");
+            t.dow_mask = (int)r.get_long(i, "dow_mask");
+            t.start_minute = (int)r.get_long(i, "start_minute");
+            t.end_minute = (int)r.get_long(i, "end_minute");
+            t.dest_type = r.get(i, "dest_type");
+            t.dest = r.get(i, "dest");
+            t.priority = (int)r.get_long(i, "priority");
+            time_routes_.push_back(t);
+        }
+    }
+
     std::map<std::string, PbxExtension> by_aor_;
     std::map<std::string, PbxExtension> by_ext_;
     std::map<std::string, PbxExtension> by_ext_tenant_;
@@ -443,6 +601,8 @@ private:
     std::map<std::string, int>          tenant_by_domain_;
     std::vector<PbxVoicebot>            bots_;
     std::vector<ServiceProviderConfig>  trunks_;
+    std::map<std::string, PbxIvrMenu>   ivr_by_name_;
+    std::vector<PbxTimeRoute>           time_routes_;
     PbxGwSettings                       settings_;
     PgResult pending_ext_;
     bool loaded_;

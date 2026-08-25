@@ -80,6 +80,8 @@ run_as_superuser "GRANT ALL PRIVILEGES ON DATABASE ${DB_NAME} TO ${DB_USER};"
 
 echo "Importing schema..."
 run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_schema.sql"
+echo "Applying IVR / time-route migration..."
+run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_ivr.sql"
 echo "Seeding laptop extensions..."
 run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_seed_laptop.sql"
 

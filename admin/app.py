@@ -172,7 +172,7 @@ def list_dids(tenant_id: Optional[int] = None, authorization: Optional[str] = He
 @app.post("/api/dids")
 def create_did(body: DidIn, authorization: Optional[str] = Header(None)):
     auth(authorization)
-    if body.destination_type not in ("extension", "application", "provider", "voicemail", "voicebot"):
+    if body.destination_type not in ("extension", "application", "provider", "voicemail", "voicebot", "ivr"):
         raise HTTPException(400, "bad destination_type")
     with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
@@ -303,3 +303,61 @@ def create_bot(body: BotIn, authorization: Optional[str] = Header(None)):
         row = cur.fetchone()
         c.commit()
         return dict(row)
+
+
+class IvrOptionIn(BaseModel):
+    digit: str
+    dest_type: str = "extension"
+    dest: str
+
+
+class IvrIn(BaseModel):
+    tenant_id: int
+    name: str
+    timeout_seconds: int = 12
+    timeout_dest_type: str = "voicemail"
+    timeout_dest: str = ""
+    options: List[IvrOptionIn] = Field(default_factory=list)
+
+
+@app.get("/api/ivr")
+def list_ivr(tenant_id: Optional[int] = None, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    q = """SELECT m.menu_id, m.tenant_id, m.name, m.timeout_seconds,
+                  m.timeout_dest_type, m.timeout_dest, m.enabled,
+                  o.digit, o.dest_type, o.destination
+           FROM pbx_ivr_menu m
+           LEFT JOIN pbx_ivr_option o ON o.menu_id = m.menu_id"""
+    args = []
+    if tenant_id:
+        q += " WHERE m.tenant_id=%s"
+        args.append(tenant_id)
+    q += " ORDER BY m.name, o.digit"
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(q, args)
+        return list(cur.fetchall())
+
+
+@app.post("/api/ivr")
+def create_ivr(body: IvrIn, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """INSERT INTO pbx_ivr_menu
+               (tenant_id, name, timeout_seconds, timeout_dest_type, timeout_dest)
+               VALUES (%s,%s,%s,%s,%s) RETURNING *""",
+            (body.tenant_id, body.name, body.timeout_seconds,
+             body.timeout_dest_type, body.timeout_dest),
+        )
+        menu = cur.fetchone()
+        for opt in body.options:
+            d = (opt.digit or "")[:1]
+            if not d:
+                continue
+            cur.execute(
+                """INSERT INTO pbx_ivr_option (menu_id, digit, dest_type, destination)
+                   VALUES (%s,%s,%s,%s)""",
+                (menu["menu_id"], d, opt.dest_type, opt.dest),
+            )
+        c.commit()
+        return dict(menu)

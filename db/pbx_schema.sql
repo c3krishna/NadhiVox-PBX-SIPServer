@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS pbx_did (
     updated_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
     CONSTRAINT pbx_did_uniq UNIQUE (tenant_id, did),
     CONSTRAINT pbx_did_dest_type_chk CHECK (destination_type IN
-        ('extension','application','provider','voicemail','voicebot'))
+        ('extension','application','provider','voicemail','voicebot','ivr'))
 );
 
 CREATE INDEX IF NOT EXISTS pbx_did_lookup_idx ON pbx_did (did, enabled);
@@ -248,5 +248,57 @@ CREATE TABLE IF NOT EXISTS pbx_gateway_settings (
 
 INSERT INTO pbx_gateway_settings (settings_id)
 VALUES (1) ON CONFLICT (settings_id) DO NOTHING;
+
+-- ---------------------------------------------------------------------
+-- Auto-attendant (IVR) + time-of-day overlay
+-- ---------------------------------------------------------------------
+-- Existing databases created before this revision still have the old
+-- DID CHECK; drop/re-add is idempotent.
+ALTER TABLE pbx_did DROP CONSTRAINT IF EXISTS pbx_did_dest_type_chk;
+ALTER TABLE pbx_did ADD CONSTRAINT pbx_did_dest_type_chk CHECK (destination_type IN
+    ('extension','application','provider','voicemail','voicebot','ivr'));
+
+CREATE TABLE IF NOT EXISTS pbx_ivr_menu (
+    menu_id              BIGSERIAL PRIMARY KEY,
+    tenant_id            INT          NOT NULL REFERENCES pbx_tenant(tenant_id),
+    name                 VARCHAR(64)  NOT NULL,
+    timeout_seconds      INT          NOT NULL DEFAULT 12,
+    timeout_dest_type    VARCHAR(16)  NOT NULL DEFAULT 'voicemail',
+    timeout_dest         VARCHAR(64)  NOT NULL DEFAULT '',
+    -- bit0=Sun .. bit6=Sat; 127 = every day. start=end=0 means always open.
+    dow_mask             SMALLINT     NOT NULL DEFAULT 127,
+    start_minute         INT          NOT NULL DEFAULT 0,
+    end_minute           INT          NOT NULL DEFAULT 0,
+    closed_dest_type     VARCHAR(16)  NOT NULL DEFAULT 'voicemail',
+    closed_dest          VARCHAR(64)  NOT NULL DEFAULT '',
+    enabled              BOOLEAN      NOT NULL DEFAULT TRUE,
+    CONSTRAINT pbx_ivr_menu_uniq UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS pbx_ivr_option (
+    option_id     BIGSERIAL PRIMARY KEY,
+    menu_id       BIGINT      NOT NULL REFERENCES pbx_ivr_menu(menu_id) ON DELETE CASCADE,
+    digit         CHAR(1)     NOT NULL,
+    dest_type     VARCHAR(16) NOT NULL,
+    destination   VARCHAR(64) NOT NULL,
+    CONSTRAINT pbx_ivr_option_uniq UNIQUE (menu_id, digit)
+);
+
+-- When a row matches the current weekday/clock it overrides the DID dest.
+-- No matching row => keep the DID destination (after-hours default).
+CREATE TABLE IF NOT EXISTS pbx_time_route (
+    route_id       BIGSERIAL PRIMARY KEY,
+    tenant_id      INT          NOT NULL REFERENCES pbx_tenant(tenant_id),
+    match_did      VARCHAR(32)  NOT NULL DEFAULT '',
+    dow_mask       SMALLINT     NOT NULL DEFAULT 127,
+    start_minute   INT          NOT NULL DEFAULT 0,
+    end_minute     INT          NOT NULL DEFAULT 1440,
+    dest_type      VARCHAR(16)  NOT NULL,
+    dest           VARCHAR(64)  NOT NULL,
+    priority       INT          NOT NULL DEFAULT 0,
+    enabled        BOOLEAN      NOT NULL DEFAULT TRUE
+);
+
+CREATE INDEX IF NOT EXISTS pbx_time_route_did_idx ON pbx_time_route (match_did, enabled);
 
 COMMIT;

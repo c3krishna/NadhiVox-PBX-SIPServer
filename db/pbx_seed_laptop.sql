@@ -47,5 +47,40 @@ WHERE tenant_id = 1
 INSERT INTO pbx_did (tenant_id, did, destination_type, destination, description)
 VALUES
     (1, '918041999001', 'extension', '1001', 'DID for desk 1001'),
-    (1, '918041999002', 'extension', '1002', 'DID for desk 1002')
+    (1, '918041999002', 'extension', '1002', 'DID for desk 1002'),
+    (1, '0',            'ivr',       'main', 'Internal auto-attendant'),
+    (1, '918041999800', 'ivr',       'main', 'Main company IVR')
 ON CONFLICT (tenant_id, did) DO NOTHING;
+
+INSERT INTO pbx_ivr_menu
+    (tenant_id, name, timeout_seconds, timeout_dest_type, timeout_dest,
+     dow_mask, start_minute, end_minute, closed_dest_type, closed_dest, enabled)
+VALUES
+    (1, 'main', 12, 'voicemail', '1001', 127, 0, 0, 'voicemail', '1001', TRUE)
+ON CONFLICT (tenant_id, name) DO NOTHING;
+
+INSERT INTO pbx_ivr_option (menu_id, digit, dest_type, destination)
+SELECT m.menu_id, d.digit, d.dt, d.dest
+FROM pbx_ivr_menu m
+CROSS JOIN (VALUES
+    ('1', 'extension', '1001'),
+    ('2', 'extension', '1002'),
+    ('3', 'voicemail', '1003'),
+    ('0', 'extension', '1001')
+) AS d(digit, dt, dest)
+WHERE m.tenant_id = 1 AND m.name = 'main'
+ON CONFLICT (menu_id, digit) DO NOTHING;
+
+-- Sat+Sun all day: company DID goes to mailbox 1001 instead of the menu.
+INSERT INTO pbx_time_route
+    (tenant_id, match_did, dow_mask, start_minute, end_minute,
+     dest_type, dest, priority, enabled)
+SELECT 1, '918041999800', 65, 0, 1440, 'voicemail', '1001', 10, TRUE
+WHERE NOT EXISTS (
+    SELECT 1 FROM pbx_time_route
+    WHERE tenant_id = 1 AND match_did = '918041999800' AND dow_mask = 65
+);
+
+INSERT INTO pbx_voicemail_box (tenant_id, mailbox, email)
+VALUES (1, '1001', ''), (1, '1002', ''), (1, '1003', '')
+ON CONFLICT (tenant_id, mailbox) DO NOTHING;

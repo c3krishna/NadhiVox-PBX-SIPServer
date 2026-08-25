@@ -178,6 +178,7 @@ struct B2BPair {
     std::vector<std::string> visited;    // loop guard
     int hops;
     Timer::Pointer no_answer_timer;
+    std::string ivr_name;
 
     B2BPair() : answered(false), hops(0) {}
 };
@@ -547,13 +548,19 @@ static bool pbx_dial_target(B2BPair *p, const std::string &target) {
     if (rr.kind == sipgw::RouteResult::VOICEMAIL) {
         return app.media.start_voicemail(p->inbound_id,
             rr.extension ? rr.extension->tenant_id : 1,
-            rr.mailbox.empty() ? target : rr.mailbox, p->caller);
+            rr.mailbox.empty() ? target : rr.mailbox, p->caller, !p->answered);
     }
     if (rr.kind == sipgw::RouteResult::VOICEBOT) {
         const sipgw::PbxVoicebot *bot = app.store.find_voicebot_by_name(rr.bot_name);
         return app.media.start_voicebot(p->inbound_id, bot ? bot->tenant_id : 1,
             rr.bot_name, bot ? bot->stt_url : "", bot ? bot->tts_url : "",
-            p->caller, target);
+            p->caller, target, !p->answered);
+    }
+    if (rr.kind == sipgw::RouteResult::IVR) {
+        p->ivr_name = rr.ivr_name;
+        const sipgw::PbxIvrMenu *m = app.store.find_ivr(rr.ivr_name);
+        return app.media.start_ivr(p->inbound_id, m ? m->tenant_id : 1,
+            rr.ivr_name, m ? m->timeout_seconds : 12, !p->answered);
     }
 
     // ---- external number: fall back to INI provider routing ----
@@ -569,6 +576,65 @@ static bool pbx_dial_target(B2BPair *p, const std::string &target) {
     std::cout << "\n[PBX] " << p->inbound_id << " -> external " << target
               << " via provider:" << d.name << " call=" << oid << std::flush;
     return true;
+}
+
+static bool pbx_apply_ivr_dest(B2BPair *p, const std::string &dtype,
+                               const std::string &dest) {
+    if (!p || dest.empty()) return false;
+    p->answered = true;
+    if (dtype == "voicemail")
+        return app.media.start_voicemail(p->inbound_id, 1, dest, p->caller, false);
+    if (dtype == "ivr") {
+        p->ivr_name = dest;
+        const sipgw::PbxIvrMenu *m = app.store.find_ivr(dest);
+        return app.media.start_ivr(p->inbound_id, m ? m->tenant_id : 1, dest,
+                                   m ? m->timeout_seconds : 12, false);
+    }
+    return pbx_dial_target(p, dest);
+}
+
+static void on_media_app_done(const std::string &call_id,
+                              const std::string &action,
+                              const std::string &target) {
+    if (action == "hangup") {
+        if (app.agent) app.agent->end_call(call_id);
+        return;
+    }
+    std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(call_id);
+    if (it == app.b2b_by_id.end()) return;
+    B2BPair *p = it->second;
+    const sipgw::PbxIvrMenu *m = app.store.find_ivr(p->ivr_name);
+    std::string dtype, dest;
+    if (action == "digit") {
+        char d = target.empty() ? 0 : target[0];
+        const sipgw::PbxIvrOption *o = m ? m->option_for(d) : NULL;
+        if (!o) {
+            std::cout << "\n[IVR] unknown digit '" << target << "' on "
+                      << p->ivr_name << std::flush;
+            if (m)
+                app.media.start_ivr(call_id, m->tenant_id, p->ivr_name,
+                                    m->timeout_seconds, false);
+            return;
+        }
+        dtype = o->dest_type;
+        dest = o->dest;
+        std::cout << "\n[IVR] " << call_id << " digit=" << target
+                  << " -> " << dtype << ":" << dest << std::flush;
+    } else if (action == "timeout") {
+        if (!m) {
+            if (app.agent) app.agent->end_call(call_id);
+            return;
+        }
+        dtype = m->timeout_dest_type;
+        dest = m->timeout_dest;
+        std::cout << "\n[IVR] " << call_id << " timeout -> " << dtype
+                  << ":" << dest << std::flush;
+    } else {
+        return;
+    }
+    if (!pbx_apply_ivr_dest(p, dtype, dest)) {
+        if (app.agent) app.agent->end_call(call_id);
+    }
 }
 
 static void pbx_release_call(B2BPair *p) {
@@ -836,6 +902,23 @@ public:
                     br_str(remote_uri.user));
                 return;
             }
+            else if (rr.kind == sipgw::RouteResult::IVR) {
+                std::string caller = br_str(remote_uri.user);
+                if (caller.empty()) caller = "anonymous";
+                B2BPair *p = new B2BPair();
+                p->inbound_id = call_id;
+                p->caller = caller;
+                p->original_called = user;
+                p->ivr_name = rr.ivr_name;
+                p->answered = true;
+                app.b2b_by_id[call_id] = p;
+                const sipgw::PbxIvrMenu *m = app.store.find_ivr(rr.ivr_name);
+                std::cout << "\n[IVR] " << call_id << " menu=" << rr.ivr_name
+                          << " did=" << rr.matched_did << std::flush;
+                app.media.start_ivr(call_id, m ? m->tenant_id : 1, rr.ivr_name,
+                                    m ? m->timeout_seconds : 12, true);
+                return;
+            }
             else if (rr.kind == sipgw::RouteResult::VOICEBOT) {
                 const sipgw::PbxVoicebot *bot =
                     app.store.find_voicebot_by_name(rr.bot_name);
@@ -971,15 +1054,21 @@ public:
         std::map<std::string, B2BPair*>::iterator bit = app.b2b_by_id.find(call_id);
         if (bit != app.b2b_by_id.end()) {
             B2BPair *p = bit->second;
-            if (call_id == p->outbound_id && !p->answered) {
+            if (call_id == p->outbound_id) {
                 if (p->no_answer_timer) p->no_answer_timer->cancel();
                 EndPoint inj_out = agent->app_inject_rtp_end_point(p->outbound_id);
-                EndPoint peer_sdp = agent->peer_rtp_end_point(p->inbound_id);
                 if (inj_out.port() != 0)
                     agent->set_rtp_relay(p->inbound_id, inj_out);
-                EndPoint sdp = peer_sdp.port() != 0 ? peer_sdp : inj_out;
-                agent->accept_call(p->inbound_id, sdp);
-                p->answered = true;
+                if (!p->answered) {
+                    EndPoint peer_sdp = agent->peer_rtp_end_point(p->inbound_id);
+                    EndPoint sdp = peer_sdp.port() != 0 ? peer_sdp : inj_out;
+                    agent->accept_call(p->inbound_id, sdp);
+                    p->answered = true;
+                } else {
+                    EndPoint inj_in = agent->app_inject_rtp_end_point(p->inbound_id);
+                    if (inj_in.port() != 0)
+                        agent->set_rtp_relay(p->outbound_id, inj_in);
+                }
                 std::cout << "\n[B2BUA] answered; cross-connected RTP "
                           << p->inbound_id << " <-> " << p->outbound_id
                           << std::flush;
@@ -999,6 +1088,8 @@ public:
             std::string other = pit->second;
             b2b_unlink(call_id);
             agent->end_call(other);
+        } else if (app.b2b_by_id.find(call_id) != app.b2b_by_id.end()) {
+            b2b_unlink(call_id);
         }
 
         std::map<std::string, sipgw::CallBridge::Pointer>::iterator it =
@@ -1023,6 +1114,8 @@ public:
             std::string other = pit->second;
             b2b_unlink(call_id);
             agent->end_call(other);
+        } else if (app.b2b_by_id.find(call_id) != app.b2b_by_id.end()) {
+            b2b_unlink(call_id);
         }
         std::map<std::string, sipgw::CallBridge::Pointer>::iterator it =
             app.bridge_by_sip.find(call_id);
@@ -1499,6 +1592,7 @@ int main(int argc, char *argv[]) {
     app.agent->set_rtp_tap(&on_rtp_tap);
     app.media.init(app.io, app.agent.get(), app.db,
                    app.cfg.rtp_record_dir, app.cfg.media_dir);
+    app.media.set_bot_done_handler(&on_media_app_done);
     if (!app.cfg.providers.empty())
         sipgw::apply_trunk_globals(app.cfg.providers[0], app.cfg.sip_gw_type);
 

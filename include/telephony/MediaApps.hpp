@@ -85,6 +85,9 @@ public:
                 la->second.listen_samples += n;
             }
         }
+        if (la != apps_.end() && la->second.mode == LocalApp::IVR_COLLECT &&
+            payload && len)
+            maybe_dtmf(call_id, la->second, pt, payload, len);
     }
 
     void stop_recording(const std::string &call_id) {
@@ -108,7 +111,8 @@ public:
     }
 
     bool start_voicemail(const std::string &call_id, int tenant_id,
-                         const std::string &mailbox, const std::string &caller) {
+                         const std::string &mailbox, const std::string &caller,
+                         bool answer = true) {
         LocalApp a;
         a.mode = LocalApp::VM_GREET;
         a.tenant_id = tenant_id;
@@ -117,14 +121,15 @@ public:
         a.ticks = 0;
         a.max_ticks = 40; // 800 ms greeting
         apps_[call_id] = a;
-        if (agent_) agent_->accept_call(call_id, EndPoint());
+        if (agent_ && answer) agent_->accept_call(call_id, EndPoint());
         return true;
     }
 
     bool start_voicebot(const std::string &call_id, int tenant_id,
                         const std::string &bot_name,
                         const std::string &stt_url, const std::string &tts_url,
-                        const std::string &from, const std::string &to) {
+                        const std::string &from, const std::string &to,
+                        bool answer = true) {
         LocalApp a;
         a.mode = LocalApp::BOT_PROMPT;
         a.tenant_id = tenant_id;
@@ -136,9 +141,27 @@ public:
         a.ticks = 0;
         a.max_ticks = 50;
         apps_[call_id] = a;
-        if (agent_) agent_->accept_call(call_id, EndPoint());
+        if (agent_ && answer) agent_->accept_call(call_id, EndPoint());
         return true;
     }
+
+    bool start_ivr(const std::string &call_id, int tenant_id,
+                   const std::string &menu_name, int timeout_seconds,
+                   bool answer = true) {
+        LocalApp a;
+        a.mode = LocalApp::IVR_COLLECT;
+        a.tenant_id = tenant_id;
+        a.bot_name = menu_name;
+        a.ticks = 0;
+        a.max_ticks = timeout_seconds > 0 ? timeout_seconds * 50 : 500;
+        a.dtmf_event = 255;
+        a.dtmf_fired = false;
+        apps_[call_id] = a;
+        if (agent_ && answer) agent_->accept_call(call_id, EndPoint());
+        return true;
+    }
+
+    void stop_app(const std::string &call_id) { apps_.erase(call_id); }
 
     void on_call_ended(const std::string &call_id) {
         finish_vm_if_needed(call_id, true);
@@ -158,13 +181,17 @@ private:
         Rec() : tenant_id(0), have_l(false), have_r(false), active(false) {}
     };
     struct LocalApp {
-        enum Mode { NONE, VM_GREET, VM_RECORD, BOT_PROMPT, BOT_LISTEN, BOT_SPEAK };
+        enum Mode { NONE, VM_GREET, VM_RECORD, BOT_PROMPT, BOT_LISTEN, BOT_SPEAK,
+                    IVR_COLLECT };
         Mode mode;
         int tenant_id, ticks, max_ticks, listen_samples;
+        unsigned dtmf_event;
+        bool dtmf_fired;
         std::string mailbox, caller, called, bot_name, stt_url, tts_url, path;
         WavWriter wav;
         std::vector<int16_t> pcm;
-        LocalApp() : mode(NONE), tenant_id(0), ticks(0), max_ticks(0), listen_samples(0) {}
+        LocalApp() : mode(NONE), tenant_id(0), ticks(0), max_ticks(0),
+                     listen_samples(0), dtmf_event(255), dtmf_fired(false) {}
     };
 
     static void mkdir_p(const std::string &d) {
@@ -204,8 +231,9 @@ private:
     void step_app(const std::string &call_id, LocalApp &a) {
         a.ticks++;
         if (a.mode == LocalApp::VM_GREET || a.mode == LocalApp::BOT_PROMPT ||
-            a.mode == LocalApp::BOT_SPEAK) {
-            play_tone_frame(call_id, a.mode == LocalApp::BOT_SPEAK ? 660.0 : 440.0);
+            a.mode == LocalApp::BOT_SPEAK || a.mode == LocalApp::IVR_COLLECT) {
+            play_tone_frame(call_id, a.mode == LocalApp::IVR_COLLECT ? 350.0
+                           : (a.mode == LocalApp::BOT_SPEAK ? 660.0 : 440.0));
         }
         if (a.mode == LocalApp::VM_GREET && a.ticks >= a.max_ticks) {
             a.mode = LocalApp::VM_RECORD;
@@ -236,6 +264,10 @@ private:
         } else if (a.mode == LocalApp::BOT_SPEAK && a.ticks >= a.max_ticks) {
             if (agent_) agent_->end_call(call_id);
             apps_.erase(call_id);
+        } else if (a.mode == LocalApp::IVR_COLLECT && a.ticks >= a.max_ticks) {
+            std::string cid = call_id;
+            apps_.erase(call_id);
+            if (bot_done_) bot_done_(cid, "timeout", "");
         }
     }
 
@@ -263,6 +295,28 @@ private:
         memcpy(p + 8, &ssrc, 4);
         memcpy(p + 12, payload, 160);
         agent_->inject_peer_rtp(call_id, buf, 172);
+    }
+
+    // RFC 2833 / telephone-event: 4-byte payload, event 0-15, end bit in byte 1.
+    void maybe_dtmf(const std::string &call_id, LocalApp &a, uint8_t pt,
+                   const uint8_t *payload, size_t len) {
+        if (pt == 0 || pt == 8 || pt == 9) return; // G.711 / G.722 audio
+        if (len < 4 || len > 16) return;
+        unsigned event = payload[0] & 0x7f;
+        bool end = (payload[1] & 0x80) != 0;
+        static const char map[] = "0123456789*#ABCD";
+        if (event > 15) return;
+        if (event != a.dtmf_event) {
+            a.dtmf_event = event;
+            a.dtmf_fired = false;
+        }
+        if (!end || a.dtmf_fired) return;
+        a.dtmf_fired = true;
+        char digit = map[event];
+        std::string cid = call_id;
+        std::string d(1, digit);
+        apps_.erase(call_id);
+        if (bot_done_) bot_done_(cid, "digit", d);
     }
 
     static uint16_t htons_u16(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }
