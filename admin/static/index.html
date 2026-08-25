@@ -31,6 +31,7 @@ nav a{color:#90cdf4;margin-right:12px}
     <a href="#trunks">Trunks</a>
     <a href="#bots">Voicebots</a>
     <a href="#ivr">IVR</a>
+    <a href="#vm">Voicemail</a>
     <a href="#live">Live</a>
     <a href="#cdr">CDR</a>
     <a href="#settings">SIP log</a>
@@ -117,6 +118,18 @@ nav a{color:#90cdf4;margin-right:12px}
   <p style="color:#9aa7b8;font-size:13px">Seeded menu <code>main</code>: press 1 → 1001, 2 → 1002, 3 → voicemail 1003. Dial 0 internally or DID 918041999800.</p>
   <div id="i_list"></div>
 </section>
+<section id="vm">
+  <h2>Voicemail mailboxes</h2>
+  <p style="color:#9aa7b8;font-size:13px">Set an email to receive WAV + optional STT/LLM summary. Worker: <code>python3 workers/vm_notify.py</code>. In-call 3-way: DTMF <code>*3</code> + extension + <code>#</code> (max 3 parties).</p>
+  <div class="row">
+    <div><label>Box ID</label><input id="vm_id" type="number"/></div>
+    <div><label>Email</label><input id="vm_email" placeholder="user@example.com"/></div>
+  </div>
+  <button onclick="saveMailbox()">Save mailbox email</button>
+  <div id="vm_boxes"></div>
+  <h2>Messages</h2>
+  <div id="vm_msgs"></div>
+</section>
 <section id="live">
   <h2>Live registrations</h2>
   <div id="live_list"></div>
@@ -133,6 +146,16 @@ nav a{color:#90cdf4;margin-right:12px}
   <h2>Gateway SIP log / debug</h2>
   <label><input type="checkbox" id="s_log" checked/> SIP log</label>
   <label><input type="checkbox" id="s_dbg"/> SIP debug</label>
+  <h2>VM email / AI (worker)</h2>
+  <div class="row">
+    <div><label>SMTP host</label><input id="s_smtp"/></div>
+    <div><label>SMTP port</label><input id="s_port" type="number" value="587"/></div>
+    <div><label>SMTP user</label><input id="s_user"/></div>
+    <div><label>SMTP pass</label><input id="s_pass" type="password"/></div>
+    <div><label>From</label><input id="s_from"/></div>
+    <div><label>STT URL</label><input id="s_stt"/></div>
+    <div><label>LLM URL</label><input id="s_llm"/></div>
+  </div>
   <button onclick="saveSettings()">Save settings</button>
 </section>
 </main>
@@ -158,6 +181,8 @@ async function refresh(){
     table(document.getElementById('k_list'), await api('/api/trunks'));
     table(document.getElementById('b_list'), await api('/api/voicebots'));
     table(document.getElementById('i_list'), await api('/api/ivr'));
+    table(document.getElementById('vm_boxes'), await api('/api/mailboxes'));
+    table(document.getElementById('vm_msgs'), await api('/api/voicemail'));
     table(document.getElementById('live_list'), await api('/api/bindings'));
     table(document.getElementById('q_list'), await api('/api/queues'));
     table(document.getElementById('cdr_list'), await api('/api/cdr'));
@@ -165,6 +190,12 @@ async function refresh(){
     const s = await api('/api/settings');
     document.getElementById('s_log').checked = !!s.sip_log_enabled;
     document.getElementById('s_dbg').checked = !!s.sip_debug;
+    if (s.smtp_host != null) document.getElementById('s_smtp').value = s.smtp_host;
+    if (s.smtp_port != null) document.getElementById('s_port').value = s.smtp_port;
+    if (s.smtp_user != null) document.getElementById('s_user').value = s.smtp_user;
+    if (s.smtp_from != null) document.getElementById('s_from').value = s.smtp_from;
+    if (s.stt_url != null) document.getElementById('s_stt').value = s.stt_url;
+    if (s.llm_url != null) document.getElementById('s_llm').value = s.llm_url;
   }catch(e){ console.warn(e); }
 }
 async function createTenant(){
@@ -197,9 +228,17 @@ async function createBot(){
     match_to:b_to.value, stt_url:b_stt.value, tts_url:b_tts.value})});
   refresh();
 }
+async function saveMailbox(){
+  await api('/api/mailboxes',{method:'PUT',body:JSON.stringify({
+    box_id:+vm_id.value, email:vm_email.value})});
+  refresh();
+}
 async function saveSettings(){
   await api('/api/settings',{method:'PUT',body:JSON.stringify({
-    sip_log_enabled:s_log.checked, sip_debug:s_dbg.checked})});
+    sip_log_enabled:s_log.checked, sip_debug:s_dbg.checked,
+    smtp_host:s_smtp.value, smtp_port:+s_port.value || 587,
+    smtp_user:s_user.value, smtp_pass:s_pass.value, smtp_from:s_from.value,
+    stt_url:s_stt.value, llm_url:s_llm.value})});
 }
 refresh();
 </script>

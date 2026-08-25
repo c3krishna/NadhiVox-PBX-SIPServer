@@ -246,13 +246,32 @@ class SettingsIn(BaseModel):
     sip_log_enabled: bool = True
     sip_debug: bool = False
     rtp_record_dir: str = "/var/lib/sipgw/recordings"
+    smtp_host: Optional[str] = None
+    smtp_port: Optional[int] = None
+    smtp_user: Optional[str] = None
+    smtp_pass: Optional[str] = None
+    smtp_from: Optional[str] = None
+    smtp_tls: Optional[bool] = None
+    stt_url: Optional[str] = None
+    llm_url: Optional[str] = None
 
 
 @app.get("/api/settings")
 def get_settings(authorization: Optional[str] = Header(None)):
     auth(authorization)
     with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute("SELECT sip_log_enabled, sip_debug, rtp_record_dir, media_dir FROM pbx_gateway_settings WHERE settings_id=1")
+        try:
+            cur.execute(
+                "SELECT sip_log_enabled, sip_debug, rtp_record_dir, media_dir, "
+                "smtp_host, smtp_port, smtp_user, smtp_from, smtp_tls, stt_url, llm_url "
+                "FROM pbx_gateway_settings WHERE settings_id=1"
+            )
+        except Exception:
+            c.rollback()
+            cur.execute(
+                "SELECT sip_log_enabled, sip_debug, rtp_record_dir, media_dir "
+                "FROM pbx_gateway_settings WHERE settings_id=1"
+            )
         row = cur.fetchone()
         return dict(row) if row else {}
 
@@ -265,6 +284,22 @@ def put_settings(body: SettingsIn, authorization: Optional[str] = Header(None)):
             "UPDATE pbx_gateway_settings SET sip_log_enabled=%s, sip_debug=%s, rtp_record_dir=%s WHERE settings_id=1",
             (body.sip_log_enabled, body.sip_debug, body.rtp_record_dir),
         )
+        if body.smtp_host is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET smtp_host=%s WHERE settings_id=1", (body.smtp_host,))
+        if body.smtp_port is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET smtp_port=%s WHERE settings_id=1", (body.smtp_port,))
+        if body.smtp_user is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET smtp_user=%s WHERE settings_id=1", (body.smtp_user,))
+        if body.smtp_pass:
+            cur.execute("UPDATE pbx_gateway_settings SET smtp_pass=%s WHERE settings_id=1", (body.smtp_pass,))
+        if body.smtp_from is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET smtp_from=%s WHERE settings_id=1", (body.smtp_from,))
+        if body.smtp_tls is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET smtp_tls=%s WHERE settings_id=1", (body.smtp_tls,))
+        if body.stt_url is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET stt_url=%s WHERE settings_id=1", (body.stt_url,))
+        if body.llm_url is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET llm_url=%s WHERE settings_id=1", (body.llm_url,))
         c.commit()
     return {"ok": True}
 
@@ -420,5 +455,51 @@ def list_holidays(authorization: Optional[str] = Header(None)):
         cur.execute(
             "SELECT holiday_id, tenant_id, holiday_date, name FROM pbx_holiday "
             "ORDER BY holiday_date"
+        )
+        return list(cur.fetchall())
+
+
+@app.get("/api/mailboxes")
+def list_mailboxes(authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT box_id, tenant_id, mailbox, email FROM pbx_voicemail_box ORDER BY mailbox"
+        )
+        return list(cur.fetchall())
+
+
+class MailboxIn(BaseModel):
+    box_id: int
+    email: str = ""
+
+
+@app.put("/api/mailboxes")
+def put_mailbox(body: MailboxIn, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "UPDATE pbx_voicemail_box SET email=%s WHERE box_id=%s "
+            "RETURNING box_id, mailbox, email",
+            (body.email.strip(), body.box_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "mailbox not found")
+        c.commit()
+        return dict(row)
+
+
+@app.get("/api/voicemail")
+def list_voicemail(limit: int = 30, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """SELECT m.message_id, b.mailbox, m.caller, m.duration_sec, m.transcript,
+                      m.summary, m.email_sent, m.created_at
+               FROM pbx_voicemail_message m
+               JOIN pbx_voicemail_box b ON b.box_id = m.box_id
+               ORDER BY m.created_at DESC LIMIT %s""",
+            (min(max(limit, 1), 200),),
         )
         return list(cur.fetchall())

@@ -967,14 +967,8 @@ public :
 	}
         write_header("To", to_uri, to_tag);
         write_header("From", from_uri, from_tag);
-	if( (SIP_GW_TYPE == SHARING_GW) || (SIP_GW_TYPE == RELIANCE_SIP) || (SIP_GW_TYPE == AIRTEL_SIP) || (SIP_GW_TYPE == BSNL_SIP) )
-	{
-        	write_header("Contact", to_uri);
-	}
-	else if( (SIP_GW_TYPE == TATA_SIP) || (SIP_GW_TYPE == VODAFONE_SIP) )
-	{
-		write_header("Contact", contact_uri);	
-	}
+        // RFC 3261: Contact is the dialog URI of this UAS, never To/From.
+        write_header("Contact", contact_uri);
         write_header("Call-ID", call_id);
 
         write_header_name("CSeq");
@@ -1087,8 +1081,8 @@ public :
         	sdp.begin('t').param("0").param("0").end();
 	        sdp.begin('m').param("audio")
         	    .param(local_rtp_end_point.port())
-	            .param("RTP/AVP").param(Default_RTP_Payload).param(Default_DTMF_Payload).end();
-        	sdp.begin('a').param("rtpmap:").param_without_space(Default_RTP_Payload).param("PCMA/8000").end();
+	            .param("RTP/AVP").param(pt).param(Default_DTMF_Payload).end();
+        	sdp.begin('a').param("rtpmap:").param_without_space(pt).param(codec_name).end();
 	        sdp.begin('a').param("rtpmap:").param_without_space(Default_DTMF_Payload).param("telephone-event/8000").end();
         	sdp.begin('a').param("ptime:20").end();
 
@@ -1102,7 +1096,7 @@ public :
 	        write_header("Max-Forwards", "70");
         	write_header("To", to_uri, to_tag);
 	        write_header("From", from_uri, from_tag);
-        	write_header("Contact", to_uri);
+        	write_header("Contact", contact_uri);
 	        write_header("Call-ID", call_id);
 
         	write_header_name("CSeq");
@@ -1122,8 +1116,8 @@ public :
 	        sdp.begin('t').param("0").param("0").end();
         	sdp.begin('m').param("audio")
 	            .param(local_rtp_end_point.port())
-        	    .param("RTP/AVP").param("8").param("101").end();
-	        sdp.begin('a').param("rtpmap:8").param("PCMA/8000").end();
+        	    .param("RTP/AVP").param(pt).param("101").end();
+	        sdp.begin('a').param("rtpmap:").param_without_space(pt).param(codec_name).end();
         	sdp.begin('a').param("rtpmap:101").param("telephone-event/8000").end();
 	        sdp.begin('a').param("fmtp:101 0-15").end();
         	sdp.begin('a').param("ptime:20").end();
@@ -1163,8 +1157,8 @@ public :
 	        sdp.begin('a').param("rtpmap:97").param("telephone-event/8000").end();
         	sdp.begin('a').param("fmtp:97 0-15").end();
 	        sdp.begin('a').param("fmtp:101 0-15").end();*/
-			.param("RTP/AVP").param(Default_RTP_Payload).param(DTMF_Payload1).param(DTMF_Payload2).end();
-		 sdp.begin('a').param("rtpmap:").param_without_space(Default_RTP_Payload).param("PCMA/8000").end();
+			.param("RTP/AVP").param(pt).param(DTMF_Payload1).param(DTMF_Payload2).end();
+		 sdp.begin('a').param("rtpmap:").param_without_space(pt).param(codec_name).end();
                 sdp.begin('a').param("rtpmap:").param_without_space(DTMF_Payload1).param("telephone-event/8000").end();
                 sdp.begin('a').param("fmtp:").param_without_space(DTMF_Payload1).param("0-15").end();
                 sdp.begin('a').param("fmtp:").param_without_space(DTMF_Payload2).param("0-15").end();

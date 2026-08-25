@@ -17,6 +17,8 @@
 #include <nitro/Timer.hpp>
 #include <nitro/Timing.hpp>
 #include <util/SharedBuffer.hpp>
+#include <cstdint>
+#include <iostream>
 #include <telephony/WavWriter.hpp>
 #include <telephony/G711Codec.hpp>
 #include <telephony/G722Codec.hpp>
@@ -94,6 +96,8 @@ public:
         if (la != apps_.end() && la->second.mode == LocalApp::IVR_COLLECT &&
             payload && len)
             maybe_dtmf(call_id, la->second, pt, payload, len);
+        if (direction == 0 && payload && len)
+            conf_capture(call_id, pt, payload, len);
     }
 
     void stop_recording(const std::string &call_id) {
@@ -173,6 +177,52 @@ public:
         return apps_.find(call_id) != apps_.end();
     }
 
+    // Mix up to CONF_MAX legs of PCM. Hairpin must be disabled by the caller
+    // (set_rtp_relay to a zero port) so this inject is the only audio path.
+    static const int CONF_MAX = 3;
+
+    bool start_conference(const std::vector<std::string> &legs) {
+        if (legs.size() < 2 || legs.size() > (size_t)CONF_MAX) return false;
+        for (size_t i = 0; i < legs.size(); ++i)
+            stop_conference(legs[i]);
+        ConfRoom room;
+        room.id = seq_++;
+        for (size_t i = 0; i < legs.size(); ++i) {
+            ConfLeg L;
+            L.call_id = legs[i];
+            L.pt = 8;
+            L.seq = 1;
+            L.ts = 0;
+            L.ssrc = 0x434F4E00u + (uint32_t)i;
+            L.have = false;
+            room.legs.push_back(L);
+            conf_index_[legs[i]] = room.id;
+            if (agent_) agent_->set_rtp_relay(legs[i], EndPoint());
+        }
+        confs_[room.id] = room;
+        std::cout << "\n[CONF] mix " << room.legs.size() << " legs"
+                  << std::flush;
+        return true;
+    }
+
+    void stop_conference(const std::string &call_id) {
+        std::map<std::string, uint32_t>::iterator ix = conf_index_.find(call_id);
+        if (ix == conf_index_.end()) return;
+        uint32_t id = ix->second;
+        std::map<uint32_t, ConfRoom>::iterator it = confs_.find(id);
+        if (it != confs_.end()) {
+            for (size_t i = 0; i < it->second.legs.size(); ++i)
+                conf_index_.erase(it->second.legs[i].call_id);
+            confs_.erase(it);
+        } else {
+            conf_index_.erase(ix);
+        }
+    }
+
+    bool in_conference(const std::string &call_id) const {
+        return conf_index_.find(call_id) != conf_index_.end();
+    }
+
     bool start_moh(const std::string &call_id, int timeout_seconds,
                    bool answer = true) {
         LocalApp a;
@@ -205,6 +255,7 @@ public:
     void on_call_ended(const std::string &call_id) {
         finish_vm_if_needed(call_id, true);
         stop_recording(call_id);
+        stop_conference(call_id);
         apps_.erase(call_id);
         dtmf_.erase(call_id);
     }
@@ -232,6 +283,20 @@ private:
         std::vector<int16_t> pcm;
         LocalApp() : mode(NONE), tenant_id(0), ticks(0), max_ticks(0),
                      listen_samples(0), dtmf_event(255), dtmf_fired(false) {}
+    };
+    struct ConfLeg {
+        std::string call_id;
+        std::vector<int16_t> pcm;
+        uint8_t pt;
+        uint16_t seq;
+        uint32_t ts, ssrc;
+        bool have;
+        ConfLeg() : pt(8), seq(1), ts(0), ssrc(0), have(false) {}
+    };
+    struct ConfRoom {
+        uint32_t id;
+        std::vector<ConfLeg> legs;
+        ConfRoom() : id(0) {}
     };
 
     static void mkdir_p(const std::string &d) {
@@ -265,6 +330,7 @@ private:
             if (it == apps_.end()) continue;
             step_app(ids[k], it->second);
         }
+        mix_conferences();
         arm_tick();
     }
 
@@ -345,6 +411,90 @@ private:
         agent_->inject_peer_rtp(call_id, buf, 172);
     }
 
+    void conf_capture(const std::string &call_id, uint8_t pt,
+                      const uint8_t *payload, size_t len) {
+        std::map<std::string, uint32_t>::iterator ix = conf_index_.find(call_id);
+        if (ix == conf_index_.end()) return;
+        if (pt != 0 && pt != 8) return;
+        std::map<uint32_t, ConfRoom>::iterator it = confs_.find(ix->second);
+        if (it == confs_.end()) return;
+        for (size_t i = 0; i < it->second.legs.size(); ++i) {
+            ConfLeg &L = it->second.legs[i];
+            if (L.call_id != call_id) continue;
+            int16_t pcm[640];
+            int n = Transcoder::payload_to_pcm8k(pt, payload, (int)len, pcm, 640, g722_);
+            if (n <= 0) return;
+            L.pcm.assign(pcm, pcm + n);
+            L.pt = pt;
+            L.have = true;
+            return;
+        }
+    }
+
+    static int16_t clip16(int v) {
+        if (v > 32767) return 32767;
+        if (v < -32768) return (int16_t)-32768;
+        return (int16_t)v;
+    }
+
+    void mix_conferences() {
+        if (!agent_ || confs_.empty()) return;
+        std::map<uint32_t, ConfRoom>::iterator it;
+        for (it = confs_.begin(); it != confs_.end(); ++it) {
+            ConfRoom &room = it->second;
+            size_t nlegs = room.legs.size();
+            if (nlegs < 2) continue;
+            for (size_t d = 0; d < nlegs; ++d) {
+                int n = 160;
+                for (size_t s = 0; s < nlegs; ++s) {
+                    if (s == d || !room.legs[s].have) continue;
+                    if ((int)room.legs[s].pcm.size() > n)
+                        n = (int)room.legs[s].pcm.size();
+                }
+                if (n > 640) n = 640;
+                int16_t mix[640];
+                for (int i = 0; i < n; ++i) mix[i] = 0;
+                bool any = false;
+                for (size_t s = 0; s < nlegs; ++s) {
+                    if (s == d || !room.legs[s].have) continue;
+                    any = true;
+                    const std::vector<int16_t> &pcm = room.legs[s].pcm;
+                    for (int i = 0; i < n; ++i) {
+                        int v = (int)mix[i] + (i < (int)pcm.size() ? pcm[(size_t)i] : 0);
+                        mix[i] = clip16(v);
+                    }
+                }
+                if (!any) continue;
+                inject_pcm(room.legs[d], mix, n);
+            }
+            for (size_t i = 0; i < nlegs; ++i)
+                room.legs[i].have = false;
+        }
+    }
+
+    void inject_pcm(ConfLeg &L, const int16_t *pcm, int n) {
+        if (!agent_ || n <= 0) return;
+        if (n > 160) n = 160;
+        uint8_t payload[160];
+        for (int i = 0; i < n; ++i) {
+            payload[i] = (L.pt == 0)
+                ? telephony::G711Codec::linear_to_ulaw(pcm[i])
+                : telephony::G711Codec::linear_to_alaw(pcm[i]);
+        }
+        SharedBuffer::Pointer buf = new SharedBuffer(12 + (size_t)n);
+        uint8_t *p = buf->bytes().begin();
+        p[0] = 0x80;
+        p[1] = L.pt;
+        uint16_t seq = htons_u16(L.seq++);
+        memcpy(p + 2, &seq, 2);
+        uint32_t ts = hton_u32(L.ts); L.ts += (uint32_t)n;
+        memcpy(p + 4, &ts, 4);
+        uint32_t ssrc = hton_u32(L.ssrc);
+        memcpy(p + 8, &ssrc, 4);
+        memcpy(p + 12, payload, (size_t)n);
+        agent_->inject_peer_rtp(L.call_id, buf, 12 + (size_t)n);
+    }
+
     // RFC 2833 / telephone-event: 4-byte payload, event 0-15, end bit in byte 1.
     void maybe_dtmf(const std::string &call_id, LocalApp &a, uint8_t pt,
                    const uint8_t *payload, size_t len) {
@@ -393,6 +543,8 @@ private:
     std::map<std::string, Rec> recs_;
     std::map<std::string, LocalApp> apps_;
     std::map<std::string, MediaDtmfEdge> dtmf_;
+    std::map<uint32_t, ConfRoom> confs_;
+    std::map<std::string, uint32_t> conf_index_;
     telephony::G722Codec g722_;
     BotDoneHandler bot_done_;
     uint16_t seq_;

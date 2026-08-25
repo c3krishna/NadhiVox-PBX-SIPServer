@@ -175,6 +175,8 @@ CREATE TABLE IF NOT EXISTS pbx_voicemail_message (
     duration_sec INT          NOT NULL DEFAULT 0,
     is_new       BOOLEAN      NOT NULL DEFAULT TRUE,
     transcript   TEXT         NOT NULL DEFAULT '',
+    summary      TEXT         NOT NULL DEFAULT '',
+    email_sent   BOOLEAN      NOT NULL DEFAULT FALSE,
     created_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
@@ -243,7 +245,15 @@ CREATE TABLE IF NOT EXISTS pbx_gateway_settings (
     sip_debug        BOOLEAN NOT NULL DEFAULT FALSE,
     rtp_record_dir   TEXT    NOT NULL DEFAULT '/var/lib/sipgw/recordings',
     media_dir        TEXT    NOT NULL DEFAULT '/var/lib/sipgw/media',
-    admin_token      VARCHAR(128) NOT NULL DEFAULT ''
+    admin_token      VARCHAR(128) NOT NULL DEFAULT '',
+    smtp_host        VARCHAR(128) NOT NULL DEFAULT '',
+    smtp_port        INT          NOT NULL DEFAULT 587,
+    smtp_user        VARCHAR(128) NOT NULL DEFAULT '',
+    smtp_pass        VARCHAR(128) NOT NULL DEFAULT '',
+    smtp_from        VARCHAR(160) NOT NULL DEFAULT '',
+    smtp_tls         BOOLEAN      NOT NULL DEFAULT TRUE,
+    stt_url          TEXT         NOT NULL DEFAULT '',
+    llm_url          TEXT         NOT NULL DEFAULT ''
 );
 
 INSERT INTO pbx_gateway_settings (settings_id)

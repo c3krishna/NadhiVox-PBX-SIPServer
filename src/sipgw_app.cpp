@@ -185,9 +185,11 @@ struct B2BPair {
     bool in_queue;
     size_t queue_idx;
     time_t queue_start;
-    int dtmf_feat;           // 0 idle, 1 saw *, 2 collecting xfer dest
+    int dtmf_feat;           // 0 idle, 1 saw *, 2 xfer dest, 3 conf dest
     std::string dtmf_buf;
     bool cdr_open;
+    std::string conf_id;       // third mixed leg (hard cap 3)
+    std::string conf_pending;  // ringing conference invite
 
     B2BPair() : answered(false), hops(0), in_queue(false), queue_idx(0),
                 queue_start(0), dtmf_feat(0), cdr_open(false) {}
@@ -247,6 +249,9 @@ static void b2b_unlink(const std::string &id) {
     }
     app.b2b_by_id.erase(p->inbound_id);
     if (!p->outbound_id.empty()) app.b2b_by_id.erase(p->outbound_id);
+    if (!p->conf_id.empty()) app.b2b_by_id.erase(p->conf_id);
+    if (!p->conf_pending.empty()) app.b2b_by_id.erase(p->conf_pending);
+    app.media.stop_conference(p->inbound_id);
     app.b2b_peer.erase(p->inbound_id);
     if (!p->outbound_id.empty()) app.b2b_peer.erase(p->outbound_id);
     delete p;
@@ -423,6 +428,7 @@ static void pbx_no_answer_expired(std::string inbound_id);
 static bool pbx_queue_ring(B2BPair *p);
 static void pbx_queue_retry(std::string inbound_id);
 static bool pbx_blind_transfer(const std::string &from_leg, const std::string &target);
+static bool pbx_conference_invite(const std::string &from_leg, const std::string &target);
 static void pbx_cdr_start(B2BPair *p);
 static void pbx_cdr_end(const std::string &call_id, const char *disp);
 
@@ -740,6 +746,46 @@ static bool pbx_blind_transfer(const std::string &from_leg, const std::string &t
     return pbx_dial_target(p, target);
 }
 
+static void pbx_restore_hairpin(B2BPair *p) {
+    if (!p || !app.agent || p->inbound_id.empty() || p->outbound_id.empty()) return;
+    EndPoint inj_out = app.agent->app_inject_rtp_end_point(p->outbound_id);
+    EndPoint inj_in = app.agent->app_inject_rtp_end_point(p->inbound_id);
+    if (inj_out.port() != 0) app.agent->set_rtp_relay(p->inbound_id, inj_out);
+    if (inj_in.port() != 0) app.agent->set_rtp_relay(p->outbound_id, inj_in);
+}
+
+static bool pbx_conference_invite(const std::string &from_leg, const std::string &target) {
+    if (target.empty() || !app.agent || !app.router) return false;
+    std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(from_leg);
+    if (it == app.b2b_by_id.end()) return false;
+    B2BPair *p = it->second;
+    if (!p->answered || p->outbound_id.empty()) return false;
+    if (!p->conf_id.empty() || !p->conf_pending.empty()) {
+        std::cout << "\n[CONF] already at cap (3) or ringing" << std::flush;
+        return false;
+    }
+    sipgw::RouteResult rr = app.router->route(target, "");
+    if (rr.kind != sipgw::RouteResult::EXTENSION || rr.targets.empty()) {
+        std::cout << "\n[CONF] " << target << " not a live extension" << std::flush;
+        return false;
+    }
+    const sipgw::ContactTarget *pick = NULL;
+    for (size_t i = 0; i < rr.targets.size(); ++i)
+        if (!rr.targets[i].is_webrtc()) { pick = &rr.targets[i]; break; }
+    if (!pick) return false;
+    IPAddress peer_ip;
+    if (!resolve_host(pick->host, peer_ip)) return false;
+    EndPoint inj_in = app.agent->app_inject_rtp_end_point(p->inbound_id);
+    std::string oid = dial_sip_peer(peer_ip, pick->port, pick->host,
+                                    pick->user, p->caller, inj_in);
+    if (oid.empty()) return false;
+    p->conf_pending = oid;
+    app.b2b_by_id[oid] = p;
+    std::cout << "\n[CONF] " << from_leg << " adding " << target
+              << " call=" << oid << std::flush;
+    return true;
+}
+
 static void pbx_queue_retry(std::string inbound_id) {
     std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(inbound_id);
     if (it == app.b2b_by_id.end()) return;
@@ -779,18 +825,22 @@ static void pbx_on_feature_dtmf(const std::string &call_id, char digit) {
     if (it == app.b2b_by_id.end()) return;
     B2BPair *p = it->second;
     if (!p->answered) return;
+    if (app.media.in_conference(call_id)) return;
     if (digit == '*') { p->dtmf_feat = 1; p->dtmf_buf.clear(); return; }
     if (p->dtmf_feat == 1) {
         if (digit == '2') { p->dtmf_feat = 2; p->dtmf_buf.clear(); return; }
+        if (digit == '3') { p->dtmf_feat = 3; p->dtmf_buf.clear(); return; }
         p->dtmf_feat = 0;
         return;
     }
-    if (p->dtmf_feat == 2) {
+    if (p->dtmf_feat == 2 || p->dtmf_feat == 3) {
+        int kind = p->dtmf_feat;
         if (digit == '#') {
             std::string dest = p->dtmf_buf;
             p->dtmf_feat = 0;
             p->dtmf_buf.clear();
-            pbx_blind_transfer(call_id, dest);
+            if (kind == 2) pbx_blind_transfer(call_id, dest);
+            else pbx_conference_invite(call_id, dest);
             return;
         }
         if (digit >= '0' && digit <= '9') {
@@ -799,7 +849,8 @@ static void pbx_on_feature_dtmf(const std::string &call_id, char digit) {
                 std::string dest = p->dtmf_buf;
                 p->dtmf_feat = 0;
                 p->dtmf_buf.clear();
-                pbx_blind_transfer(call_id, dest);
+                if (kind == 2) pbx_blind_transfer(call_id, dest);
+                else pbx_conference_invite(call_id, dest);
             }
         }
     }
@@ -808,8 +859,10 @@ static void pbx_on_feature_dtmf(const std::string &call_id, char digit) {
 static void pbx_release_call(B2BPair *p) {
     std::string in = p->inbound_id;
     std::string out = p->outbound_id;
+    std::string conf = p->conf_id.empty() ? p->conf_pending : p->conf_id;
     b2b_unlink(in);
     if (!out.empty()) app.agent->end_call(out);
+    if (!conf.empty()) app.agent->end_call(conf);
     app.agent->end_call(in);
 }
 
@@ -1287,6 +1340,19 @@ public:
         std::map<std::string, B2BPair*>::iterator bit = app.b2b_by_id.find(call_id);
         if (bit != app.b2b_by_id.end()) {
             B2BPair *p = bit->second;
+            if (call_id == p->conf_pending) {
+                p->conf_id = call_id;
+                p->conf_pending.clear();
+                std::vector<std::string> legs;
+                legs.push_back(p->inbound_id);
+                legs.push_back(p->outbound_id);
+                legs.push_back(p->conf_id);
+                app.media.start_conference(legs);
+                std::cout << "\n[CONF] 3-way mixed "
+                          << p->inbound_id << " + " << p->outbound_id
+                          << " + " << p->conf_id << std::flush;
+                return;
+            }
             if (call_id == p->outbound_id) {
                 if (p->in_queue) {
                     app.media.stop_app(p->inbound_id);
@@ -1323,6 +1389,17 @@ public:
         std::map<std::string, B2BPair*>::iterator qit = app.b2b_by_id.find(call_id);
         if (qit != app.b2b_by_id.end()) {
             B2BPair *qp = qit->second;
+            if (call_id == qp->conf_pending || call_id == qp->conf_id) {
+                bool was_mixed = !qp->conf_id.empty();
+                qp->conf_pending.clear();
+                qp->conf_id.clear();
+                app.b2b_by_id.erase(call_id);
+                app.media.stop_conference(qp->inbound_id);
+                if (was_mixed) pbx_restore_hairpin(qp);
+                std::cout << "\n[CONF] third party left; 2-way restored"
+                          << std::flush;
+                return;
+            }
             if (qp->in_queue && call_id == qp->outbound_id) {
                 b2b_detach_outbound(qp);
                 pbx_queue_retry(qp->inbound_id);
@@ -1336,8 +1413,15 @@ public:
         std::map<std::string, std::string>::iterator pit = app.b2b_peer.find(call_id);
         if (pit != app.b2b_peer.end()) {
             std::string other = pit->second;
+            std::string extra;
+            std::map<std::string, B2BPair*>::iterator xp = app.b2b_by_id.find(call_id);
+            if (xp != app.b2b_by_id.end()) {
+                extra = xp->second->conf_id.empty() ? xp->second->conf_pending
+                                                    : xp->second->conf_id;
+            }
             b2b_unlink(call_id);
             agent->end_call(other);
+            if (!extra.empty() && extra != other) agent->end_call(extra);
         } else if (app.b2b_by_id.find(call_id) != app.b2b_by_id.end()) {
             b2b_unlink(call_id);
         }

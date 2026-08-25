@@ -634,7 +634,8 @@ public :
 		if (g_rtp_tap && bytes_received > 12)
 			g_rtp_tap(call_id_, 0, (const uint8_t *)bytes.begin() + 12,
 			          bytes_received - 12, ((const uint8_t *)bytes.begin())[1] & 0x7f);
-		send_rtp_packet(relay_rtp_local_end_point_,bytes,buffer,udp_socket_rtp_remote_);
+		if (relay_rtp_local_end_point_.port() != 0)
+			send_rtp_packet(relay_rtp_local_end_point_,bytes,buffer,udp_socket_rtp_remote_);
 
 		begin_receive_rtp_local();
 	}
@@ -653,7 +654,8 @@ public :
 		if (g_rtp_tap && bytes_received > 12)
 			g_rtp_tap(call_id_, 1, (const uint8_t *)bytes.begin() + 12,
 			          bytes_received - 12, ((const uint8_t *)bytes.begin())[1] & 0x7f);
-		send_rtp_packet(relay_rtp_remote_end_point_,bytes,buffer,udp_socket_rtp_local_);
+		if (relay_rtp_remote_end_point_.port() != 0)
+			send_rtp_packet(relay_rtp_remote_end_point_,bytes,buffer,udp_socket_rtp_local_);
 		begin_receive_rtp_remote();
 	}
 	void send_rtp_packet(
@@ -800,7 +802,15 @@ public :
 	
     boost::posix_time::ptime timeLocal = boost::posix_time::second_clock::local_time();
 	std::cout<<"\n"<<timeLocal<<"\t Accept Call State  : "<<state_<<std::flush<<"\n";
-        if(state_ == INCOMING_RECEIVED || state_ == INCOMING_ACCEPTED)
+        // A second 200 (IVR already answered, queue agent answers, etc.)
+        // clears INVITE and restarts the ACK timer. Update SDP bind only.
+        if(state_ == INCOMING_ACCEPTED)
+	{
+	        if (local_rtp_end_point.port() != 0)
+	            local_rtp_end_point_ = local_rtp_end_point;
+                return;
+	}
+        if(state_ == INCOMING_RECEIVED)
 	{
         	state_ = INCOMING_ACCEPTED;
 	        if (local_rtp_end_point.port() != 0)
@@ -2357,7 +2367,7 @@ string int2hex(unsigned int val, bool lowercase)
         SharedBuffer::Pointer buffer = new SharedBuffer(2048);
         BufferWriter buffer_writer(buffer->bytes());
         SIPWriter sip_writer(buffer_writer.stream());
-        sip_writer.write_invite_ringing_response(contact_uri_,
+        sip_writer.write_invite_ringing_response(dialog_contact_uri(),
             local_uri_, remote_uri_,
             string_to_bytes(local_tag_), string_to_bytes(remote_tag_),
             request.via_count, request.via,
