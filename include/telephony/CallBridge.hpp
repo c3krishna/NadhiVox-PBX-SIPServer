@@ -52,6 +52,7 @@ public:
           webrtc_port_(webrtc_port),
           hairpin_port_(hairpin_port),
           offer_opus_(wcfg.opus_enabled),
+          offer_g722_(wcfg.g722_enabled),
           ws_conn_id_(0),
           direction_(BROWSER_ORIGINATED),
           answered_(false)
@@ -117,6 +118,7 @@ public:
         p.dtls_fp_sha256 = media_.fingerprint_sha256();
         p.dtls_server = true;          // a=setup:passive
         p.offer_opus = offer_opus_;
+        p.offer_g722 = offer_g722_;
         (void)as_answer;
         return WebRTCSDPBuilder::build(p);
     }
@@ -184,6 +186,7 @@ private:
     unsigned short webrtc_port_;
     unsigned short hairpin_port_;
     bool offer_opus_;
+    bool offer_g722_;
     EndPoint inject_ep_;
     uint64_t ws_conn_id_;
     Direction direction_;

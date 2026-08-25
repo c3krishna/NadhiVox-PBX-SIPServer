@@ -177,7 +177,12 @@ private:
         out.local_media_ip = get(g, "local_media_ip", out.local_sip_ip);
         out.channel_offset = getu(g, "channel_offset", 0);
         out.capacity       = getu(g, "capacity", 100);
-        out.sip_gw_type    = (int)getu(g, "sip_gw_type", 5); // AIRTEL_SIP
+        out.sip_gw_type    = (int)getu(g, "sip_gw_type", 5); // legacy default AIRTEL
+        out.sip_log              = getb(g, "sip_log", true);
+        out.sip_debug            = getb(g, "sip_debug", false);
+        out.rtp_record_dir       = get(g, "rtp_record_dir", "/var/lib/sipgw/recordings");
+        out.media_dir            = get(g, "media_dir", "/var/lib/sipgw/media");
+        out.admin_token          = get(g, "admin_token");
         out.registrar_default_expires = getu(g, "registrar_default_expires", 3600);
         out.registrar_min_expires     = getu(g, "registrar_min_expires", 60);
         out.db_enabled           = getu(g, "db_enabled", 0) != 0;
@@ -350,9 +355,18 @@ private:
             sp.health_check_enabled = getb(p, "health_check_enabled", false);
             sp.health_check_interval_sec = getu(p, "health_check_interval_sec", 60);
             sp.register_dids       = split_csv(get(p, "register_dids"));
+            sp.profile             = get(p, "profile");
+            sp.sip_gw_type         = (int)getu(p, "sip_gw_type", 0);
+            if (sp.profile.empty() && sp.sip_gw_type == 0)
+                sp.profile = "airtel";
 
             if (sp.sip_proxy_host.empty()) {
                 error_ = "[" + it->first + "] sip_proxy_host is required";
+                return false;
+            }
+            if (out.providers.size() >= 5) {
+                error_ = "at most 5 [provider.*] trunks are allowed "
+                         "(skip extra section [" + it->first + "])";
                 return false;
             }
             out.providers.push_back(sp);
@@ -434,6 +448,7 @@ private:
         cfg.rtp_port_start  = getu(w, "rtp_port_start", 20000);
         cfg.rtp_port_end    = getu(w, "rtp_port_end", 30000);
         cfg.opus_enabled    = getb(w, "opus_enabled", true);
+        cfg.g722_enabled    = getb(w, "g722_enabled", true);
     }
 
     std::string path_;

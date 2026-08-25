@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>SIPGW PBX Admin</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#0f1419;color:#e7ecf3}
+header{background:#1a2332;padding:16px 24px;display:flex;gap:16px;align-items:center}
+h1{font-size:18px;margin:0}
+main{padding:24px;max-width:1100px;margin:auto}
+section{background:#1a2332;border-radius:8px;padding:16px;margin-bottom:16px}
+label{display:block;font-size:12px;color:#9aa7b8;margin-top:8px}
+input,select,button{padding:8px;border-radius:4px;border:1px solid #334;background:#0f1419;color:#e7ecf3}
+button{background:#2b6cb0;border:0;cursor:pointer;margin-top:12px}
+button:hover{background:#3182ce}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:12px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #2a3544}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+.row>*{flex:1;min-width:140px}
+#tokenbar{margin-left:auto}
+nav a{color:#90cdf4;margin-right:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>SIPGW PBX Admin</h1>
+  <nav>
+    <a href="#tenants">Tenants</a>
+    <a href="#agents">Agents</a>
+    <a href="#dids">DIDs</a>
+    <a href="#trunks">Trunks</a>
+    <a href="#bots">Voicebots</a>
+    <a href="#settings">SIP log</a>
+  </nav>
+  <div id="tokenbar">Token <input id="tok" type="password" value="changeme" style="width:140px"/></div>
+</header>
+<main>
+<section id="tenants">
+  <h2>Tenants (clients)</h2>
+  <div class="row">
+    <div><label>Name</label><input id="t_name"/></div>
+    <div><label>SIP domain</label><input id="t_dom"/></div>
+    <div><label>Max agents</label><input id="t_agents" type="number" value="50"/></div>
+  </div>
+  <button onclick="createTenant()">Create tenant</button>
+  <div id="t_list"></div>
+</section>
+<section id="agents">
+  <h2>Agents / extensions</h2>
+  <div class="row">
+    <div><label>Tenant ID</label><input id="a_tid" type="number" value="1"/></div>
+    <div><label>Extension</label><input id="a_ext"/></div>
+    <div><label>Domain</label><input id="a_dom"/></div>
+    <div><label>Password</label><input id="a_pw" type="password"/></div>
+    <div><label>Outbound CLI</label><input id="a_cli"/></div>
+  </div>
+  <label><input type="checkbox" id="a_rec"/> Record calls</label>
+  <button onclick="createAgent()">Create agent</button>
+  <div id="a_list"></div>
+</section>
+<section id="dids">
+  <h2>DID routing (From / To)</h2>
+  <div class="row">
+    <div><label>Tenant ID</label><input id="d_tid" type="number" value="1"/></div>
+    <div><label>DID / To</label><input id="d_did"/></div>
+    <div><label>Type</label>
+      <select id="d_type">
+        <option>extension</option><option>application</option>
+        <option>provider</option><option>voicemail</option><option>voicebot</option>
+      </select></div>
+    <div><label>Destination</label><input id="d_dest"/></div>
+    <div><label>Match From</label><input id="d_from"/></div>
+  </div>
+  <button onclick="createDid()">Create DID</button>
+  <div id="d_list"></div>
+</section>
+<section id="trunks">
+  <h2>SIP trunks (max 5 per tenant)</h2>
+  <div class="row">
+    <div><label>Tenant ID</label><input id="k_tid" type="number" value="1"/></div>
+    <div><label>Name</label><input id="k_name"/></div>
+    <div><label>Proxy host</label><input id="k_host"/></div>
+    <div><label>Profile</label>
+      <select id="k_prof">
+        <option>generic</option><option>airtel</option><option>tata</option>
+        <option>reliance</option><option>vodafone</option><option>bsnl</option>
+      </select></div>
+    <div><label>Codec prefs</label><input id="k_codec" value="PCMA,PCMU,G722"/></div>
+  </div>
+  <label><input type="checkbox" id="k_reg" checked/> REGISTER to provider</label>
+  <div class="row">
+    <div><label>Auth user</label><input id="k_user"/></div>
+    <div><label>Auth secret</label><input id="k_pass" type="password"/></div>
+  </div>
+  <button onclick="createTrunk()">Create trunk</button>
+  <div id="k_list"></div>
+</section>
+<section id="bots">
+  <h2>Voicebots (From / To matching)</h2>
+  <div class="row">
+    <div><label>Tenant ID</label><input id="b_tid" type="number" value="1"/></div>
+    <div><label>Name</label><input id="b_name"/></div>
+    <div><label>Match From</label><input id="b_from"/></div>
+    <div><label>Match To</label><input id="b_to"/></div>
+    <div><label>STT URL</label><input id="b_stt"/></div>
+    <div><label>TTS URL</label><input id="b_tts"/></div>
+  </div>
+  <button onclick="createBot()">Create voicebot</button>
+  <div id="b_list"></div>
+</section>
+<section id="settings">
+  <h2>Gateway SIP log / debug</h2>
+  <label><input type="checkbox" id="s_log" checked/> SIP log</label>
+  <label><input type="checkbox" id="s_dbg"/> SIP debug</label>
+  <button onclick="saveSettings()">Save settings</button>
+</section>
+</main>
+<script>
+const tok = () => document.getElementById('tok').value;
+const hdr = () => ({Authorization:'Bearer '+tok(), 'Content-Type':'application/json'});
+async function api(path, opt){
+  const r = await fetch(path, Object.assign({headers:hdr()}, opt||{}));
+  if(!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+function table(el, rows){
+  if(!rows.length){ el.innerHTML='<p>none</p>'; return; }
+  const keys = Object.keys(rows[0]);
+  el.innerHTML = '<table><tr>'+keys.map(k=>'<th>'+k+'</th>').join('')+'</tr>'+
+    rows.map(rw=>'<tr>'+keys.map(k=>'<td>'+ (rw[k]??'') +'</td>').join('')+'</tr>').join('')+'</table>';
+}
+async function refresh(){
+  try{
+    table(document.getElementById('t_list'), await api('/api/tenants'));
+    table(document.getElementById('a_list'), await api('/api/agents'));
+    table(document.getElementById('d_list'), await api('/api/dids'));
+    table(document.getElementById('k_list'), await api('/api/trunks'));
+    table(document.getElementById('b_list'), await api('/api/voicebots'));
+    const s = await api('/api/settings');
+    document.getElementById('s_log').checked = !!s.sip_log_enabled;
+    document.getElementById('s_dbg').checked = !!s.sip_debug;
+  }catch(e){ console.warn(e); }
+}
+async function createTenant(){
+  await api('/api/tenants',{method:'POST',body:JSON.stringify({
+    tenant_name:t_name.value, sip_domain:t_dom.value, max_agents:+t_agents.value, max_trunks:5})});
+  refresh();
+}
+async function createAgent(){
+  await api('/api/agents',{method:'POST',body:JSON.stringify({
+    tenant_id:+a_tid.value, extension:a_ext.value, sip_domain:a_dom.value,
+    password:a_pw.value, outbound_cli:a_cli.value, record_calls:a_rec.checked})});
+  refresh();
+}
+async function createDid(){
+  await api('/api/dids',{method:'POST',body:JSON.stringify({
+    tenant_id:+d_tid.value, did:d_did.value, destination_type:d_type.value,
+    destination:d_dest.value, match_from:d_from.value})});
+  refresh();
+}
+async function createTrunk(){
+  await api('/api/trunks',{method:'POST',body:JSON.stringify({
+    tenant_id:+k_tid.value, name:k_name.value, sip_proxy_host:k_host.value,
+    profile:k_prof.value, codec_prefs:k_codec.value, register_required:k_reg.checked,
+    auth_username:k_user.value, auth_password:k_pass.value})});
+  refresh();
+}
+async function createBot(){
+  await api('/api/voicebots',{method:'POST',body:JSON.stringify({
+    tenant_id:+b_tid.value, name:b_name.value, match_from:b_from.value,
+    match_to:b_to.value, stt_url:b_stt.value, tts_url:b_tts.value})});
+  refresh();
+}
+async function saveSettings(){
+  await api('/api/settings',{method:'PUT',body:JSON.stringify({
+    sip_log_enabled:s_log.checked, sip_debug:s_dbg.checked})});
+}
+refresh();
+</script>
+</body>
+</html>

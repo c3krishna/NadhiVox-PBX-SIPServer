@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""SIPGW PBX admin: tenants, agents, DIDs, SIP trunks (max 5), CF, SIP log.
+Writes PostgreSQL; sipgw_app picks changes up on pbx_refresh_seconds.
+Run: uvicorn admin.app:app --host 0.0.0.0 --port 8080
+Env: SIPGW_DB (libpq conninfo), SIPGW_ADMIN_TOKEN
+"""
+import hashlib
+import os
+from typing import Optional, List
+
+import psycopg2
+import psycopg2.extras
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+CONN = os.environ.get(
+    "SIPGW_DB",
+    "host=127.0.0.1 port=5432 user=postgres password=sipgwtest dbname=sipgw",
+)
+TOKEN = os.environ.get("SIPGW_ADMIN_TOKEN", "changeme")
+STATIC = os.path.join(os.path.dirname(__file__), "static")
+
+app = FastAPI(title="SIPGW PBX Admin")
+app.mount("/assets", StaticFiles(directory=STATIC), name="assets")
+
+
+def db():
+    return psycopg2.connect(CONN)
+
+
+def auth(authorization: Optional[str]):
+    if not authorization:
+        raise HTTPException(401, "missing Authorization")
+    got = authorization.replace("Bearer ", "").strip()
+    if got != TOKEN:
+        raise HTTPException(403, "forbidden")
+
+
+def ha1(user, realm, password):
+    return hashlib.md5(f"{user}:{realm}:{password}".encode()).hexdigest()
+
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(STATIC, "index.html"))
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True}
+
+
+class TenantIn(BaseModel):
+    tenant_name: str
+    sip_domain: str
+    max_agents: int = 50
+    max_trunks: int = 5
+    enabled: bool = True
+
+
+@app.get("/api/tenants")
+def list_tenants(authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM pbx_tenant ORDER BY tenant_id")
+        return list(cur.fetchall())
+
+
+@app.post("/api/tenants")
+def create_tenant(body: TenantIn, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    trunks = min(max(body.max_trunks, 1), 5)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "INSERT INTO pbx_tenant (tenant_name, sip_domain, max_agents, max_trunks, enabled) "
+            "VALUES (%s,%s,%s,%s,%s) RETURNING *",
+            (body.tenant_name, body.sip_domain, body.max_agents, trunks, body.enabled),
+        )
+        row = cur.fetchone()
+        c.commit()
+        return dict(row)
+
+
+class AgentIn(BaseModel):
+    tenant_id: int
+    extension: str
+    sip_domain: str
+    password: str = ""
+    display_name: str = ""
+    webrtc_allowed: bool = False
+    outbound_cli: str = ""
+    call_limit: int = 2
+    dnd: bool = False
+    cf_unconditional: str = ""
+    cf_busy: str = ""
+    cf_no_answer: str = ""
+    cf_unreachable: str = ""
+    vm_enabled: bool = False
+    record_calls: bool = False
+    agent_label: str = ""
+
+
+@app.get("/api/agents")
+def list_agents(tenant_id: Optional[int] = None, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    q = "SELECT extension_id, tenant_id, extension, sip_domain, display_name, webrtc_allowed, outbound_cli, call_limit, dnd, cf_unconditional, cf_busy, cf_no_answer, cf_unreachable, vm_enabled, record_calls, agent_label, enabled FROM pbx_extension"
+    args = []
+    if tenant_id:
+        q += " WHERE tenant_id = %s"
+        args.append(tenant_id)
+    q += " ORDER BY extension"
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(q, args)
+        return list(cur.fetchall())
+
+
+@app.post("/api/agents")
+def create_agent(body: AgentIn, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT max_agents FROM pbx_tenant WHERE tenant_id=%s", (body.tenant_id,))
+        t = cur.fetchone()
+        if not t:
+            raise HTTPException(404, "tenant not found")
+        cur.execute("SELECT COUNT(*) AS n FROM pbx_extension WHERE tenant_id=%s", (body.tenant_id,))
+        if cur.fetchone()["n"] >= t["max_agents"]:
+            raise HTTPException(400, "max_agents reached")
+        digest = ha1(body.extension, body.sip_domain, body.password) if body.password else None
+        cur.execute(
+            """INSERT INTO pbx_extension
+               (tenant_id, extension, sip_domain, display_name, realm, ha1, password,
+                webrtc_allowed, outbound_cli, call_limit, dnd, cf_unconditional, cf_busy,
+                cf_no_answer, cf_unreachable, vm_enabled, record_calls, agent_label)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               RETURNING extension_id""",
+            (body.tenant_id, body.extension, body.sip_domain, body.display_name,
+             body.sip_domain, digest, None, body.webrtc_allowed, body.outbound_cli,
+             body.call_limit, body.dnd, body.cf_unconditional, body.cf_busy,
+             body.cf_no_answer, body.cf_unreachable, body.vm_enabled,
+             body.record_calls, body.agent_label),
+        )
+        row = cur.fetchone()
+        c.commit()
+        return dict(row)
+
+
+class DidIn(BaseModel):
+    tenant_id: int
+    did: str
+    destination_type: str
+    destination: str
+    match_from: str = ""
+    match_to: str = ""
+    description: str = ""
+
+
+@app.get("/api/dids")
+def list_dids(tenant_id: Optional[int] = None, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    q = "SELECT * FROM pbx_did"
+    args = []
+    if tenant_id:
+        q += " WHERE tenant_id=%s"
+        args.append(tenant_id)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(q, args)
+        return list(cur.fetchall())
+
+
+@app.post("/api/dids")
+def create_did(body: DidIn, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    if body.destination_type not in ("extension", "application", "provider", "voicemail", "voicebot"):
+        raise HTTPException(400, "bad destination_type")
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """INSERT INTO pbx_did (tenant_id, did, destination_type, destination, match_from, match_to, description)
+               VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+            (body.tenant_id, body.did, body.destination_type, body.destination,
+             body.match_from, body.match_to, body.description),
+        )
+        row = cur.fetchone()
+        c.commit()
+        return dict(row)
+
+
+class TrunkIn(BaseModel):
+    tenant_id: int
+    name: str
+    sip_proxy_host: str
+    sip_proxy_port: int = 5060
+    sip_domain: str = ""
+    register_required: bool = True
+    auth_username: str = ""
+    auth_password: str = ""
+    auth_realm: str = ""
+    profile: str = "generic"
+    codec_prefs: str = "PCMA,PCMU"
+    register_dids: str = ""
+    pivot_number: str = ""
+
+
+@app.get("/api/trunks")
+def list_trunks(tenant_id: Optional[int] = None, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    q = "SELECT trunk_id, tenant_id, name, sip_proxy_host, sip_proxy_port, sip_domain, register_required, auth_username, profile, codec_prefs, register_dids, enabled FROM pbx_sip_trunk"
+    args = []
+    if tenant_id:
+        q += " WHERE tenant_id=%s"
+        args.append(tenant_id)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(q, args)
+        return list(cur.fetchall())
+
+
+@app.post("/api/trunks")
+def create_trunk(body: TrunkIn, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT max_trunks FROM pbx_tenant WHERE tenant_id=%s", (body.tenant_id,))
+        t = cur.fetchone()
+        if not t:
+            raise HTTPException(404, "tenant not found")
+        cap = min(int(t["max_trunks"] or 5), 5)
+        cur.execute("SELECT COUNT(*) AS n FROM pbx_sip_trunk WHERE tenant_id=%s", (body.tenant_id,))
+        if cur.fetchone()["n"] >= cap:
+            raise HTTPException(400, "max 5 SIP trunks per tenant")
+        cur.execute(
+            """INSERT INTO pbx_sip_trunk
+               (tenant_id, name, sip_proxy_host, sip_proxy_port, sip_domain, register_required,
+                auth_username, auth_password, auth_realm, profile, codec_prefs, register_dids, pivot_number)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING trunk_id""",
+            (body.tenant_id, body.name, body.sip_proxy_host, body.sip_proxy_port,
+             body.sip_domain or body.sip_proxy_host, body.register_required,
+             body.auth_username, body.auth_password, body.auth_realm or body.sip_domain,
+             body.profile, body.codec_prefs, body.register_dids, body.pivot_number),
+        )
+        row = cur.fetchone()
+        c.commit()
+        return dict(row)
+
+
+class SettingsIn(BaseModel):
+    sip_log_enabled: bool = True
+    sip_debug: bool = False
+    rtp_record_dir: str = "/var/lib/sipgw/recordings"
+
+
+@app.get("/api/settings")
+def get_settings(authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT sip_log_enabled, sip_debug, rtp_record_dir, media_dir FROM pbx_gateway_settings WHERE settings_id=1")
+        row = cur.fetchone()
+        return dict(row) if row else {}
+
+
+@app.put("/api/settings")
+def put_settings(body: SettingsIn, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE pbx_gateway_settings SET sip_log_enabled=%s, sip_debug=%s, rtp_record_dir=%s WHERE settings_id=1",
+            (body.sip_log_enabled, body.sip_debug, body.rtp_record_dir),
+        )
+        c.commit()
+    return {"ok": True}
+
+
+class BotIn(BaseModel):
+    tenant_id: int
+    name: str
+    stt_url: str = ""
+    tts_url: str = ""
+    match_from: str = ""
+    match_to: str = ""
+
+
+@app.get("/api/voicebots")
+def list_bots(tenant_id: Optional[int] = None, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    q = "SELECT * FROM pbx_voicebot"
+    args = []
+    if tenant_id:
+        q += " WHERE tenant_id=%s"
+        args.append(tenant_id)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(q, args)
+        return list(cur.fetchall())
+
+
+@app.post("/api/voicebots")
+def create_bot(body: BotIn, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """INSERT INTO pbx_voicebot (tenant_id, name, stt_url, tts_url, match_from, match_to)
+               VALUES (%s,%s,%s,%s,%s,%s) RETURNING *""",
+            (body.tenant_id, body.name, body.stt_url, body.tts_url, body.match_from, body.match_to),
+        )
+        row = cur.fetchone()
+        c.commit()
+        return dict(row)

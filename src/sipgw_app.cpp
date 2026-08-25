@@ -36,6 +36,8 @@
 #include <telephony/PgDatabase.hpp>
 #include <telephony/PbxStore.hpp>
 #include <telephony/ExtensionRouter.hpp>
+#include <telephony/SipTrunkProfile.hpp>
+#include <telephony/MediaApps.hpp>
 #include <misc/Helpers.hpp>
 
 using namespace nitro;
@@ -196,6 +198,7 @@ struct App {
     sipgw::PgDatabase       *db;
     sipgw::PbxStore          store;
     sipgw::ExtensionRouter  *router;
+    sipgw::MediaApps         media;
     Timer::Pointer           refresh_timer;
     Timer::Pointer           qualify_timer;
     unsigned int             options_cseq;
@@ -330,7 +333,10 @@ static std::string dial_sip_peer(const IPAddress &peer_ip,
                                  const std::string &domain,
                                  const std::string &called,
                                  const std::string &caller,
-                                 const EndPoint &rtp_relay_toward_inbound) {
+                                 const EndPoint &rtp_relay_toward_inbound,
+                                 const sipgw::ServiceProviderConfig *sp = NULL) {
+    if (sp)
+        sipgw::apply_trunk_globals(*sp, app.cfg.sip_gw_type);
     static std::string scheme = "sip";
     static std::string called_s, caller_s, domain_s, host_s;
     called_s = called;
@@ -528,7 +534,7 @@ static bool pbx_dial_target(B2BPair *p, const std::string &target) {
                          : peer_from_provider(*sp, peer_ip, peer_port, dom);
         if (!ok) return false;
         std::string oid = dial_sip_peer(peer_ip, peer_port, dom,
-                                        target, p->caller, inj_in);
+                                        target, p->caller, inj_in, sp);
         if (oid.empty()) return false;
         b2b_attach_outbound(p, oid);
         p->current_ext.clear();
@@ -538,13 +544,25 @@ static bool pbx_dial_target(B2BPair *p, const std::string &target) {
         return true;
     }
 
+    if (rr.kind == sipgw::RouteResult::VOICEMAIL) {
+        return app.media.start_voicemail(p->inbound_id,
+            rr.extension ? rr.extension->tenant_id : 1,
+            rr.mailbox.empty() ? target : rr.mailbox, p->caller);
+    }
+    if (rr.kind == sipgw::RouteResult::VOICEBOT) {
+        const sipgw::PbxVoicebot *bot = app.store.find_voicebot_by_name(rr.bot_name);
+        return app.media.start_voicebot(p->inbound_id, bot ? bot->tenant_id : 1,
+            rr.bot_name, bot ? bot->stt_url : "", bot ? bot->tts_url : "",
+            p->caller, target);
+    }
+
     // ---- external number: fall back to INI provider routing ----
     sipgw::RouteDecision d = sipgw::select_route(app.cfg, target, "provider");
     if (!d.ok || !d.provider) return false;
     IPAddress peer_ip; unsigned short peer_port = 5060; std::string dom;
     if (!peer_from_provider(*d.provider, peer_ip, peer_port, dom)) return false;
     std::string oid = dial_sip_peer(peer_ip, peer_port, dom,
-                                    target, p->caller, inj_in);
+                                    target, p->caller, inj_in, d.provider);
     if (oid.empty()) return false;
     b2b_attach_outbound(p, oid);
     p->current_ext.clear();
@@ -685,7 +703,8 @@ static bool start_b2bua(const std::string &inbound_id,
     }
 
     std::string outbound_id = dial_sip_peer(peer_ip, peer_port, domain,
-                                            called, caller, inj_in);
+                                            called, caller, inj_in,
+                                            route.kind == "provider" ? route.provider : NULL);
     if (outbound_id.empty()) return false;
 
     B2BPair *pair = new B2BPair();
@@ -727,7 +746,7 @@ public:
         //    layer is disabled or yields no match, so db_enabled=0
         //    preserves the previous behaviour exactly.
         if (app.router && app.store.loaded()) {
-            sipgw::RouteResult rr = app.router->route(user, domain);
+            sipgw::RouteResult rr = app.router->route(user, domain, br_str(remote_uri.user));
 
             if (rr.kind == sipgw::RouteResult::EXTENSION ||
                 rr.kind == sipgw::RouteResult::EXTENSION_OFFLINE) {
@@ -756,6 +775,9 @@ public:
                     p->original_called = user;
                     p->visited.push_back(user);
                     app.b2b_by_id[call_id] = p;
+                    if (rr.extension && rr.extension->record_calls)
+                        app.media.start_recording(call_id, rr.extension->tenant_id,
+                                                  caller, user);
 
                     if (!pbx_dial_target(p, user)) {
                         b2b_unlink(call_id);
@@ -807,6 +829,46 @@ public:
                               << rr.peer_name << "' -- falling back to INI routing"
                               << std::flush;
                 }
+            }
+            else if (rr.kind == sipgw::RouteResult::VOICEMAIL) {
+                app.media.start_voicemail(call_id, 1,
+                    rr.mailbox.empty() ? user : rr.mailbox,
+                    br_str(remote_uri.user));
+                return;
+            }
+            else if (rr.kind == sipgw::RouteResult::VOICEBOT) {
+                const sipgw::PbxVoicebot *bot =
+                    app.store.find_voicebot_by_name(rr.bot_name);
+                app.media.start_voicebot(call_id, bot ? bot->tenant_id : 1,
+                    rr.bot_name, bot ? bot->stt_url : "",
+                    bot ? bot->tts_url : "",
+                    br_str(remote_uri.user), user);
+                return;
+            }
+
+            // Registered extension dialling a PSTN / external number:
+            // identify the caller and send the call out a SIP trunk.
+            const sipgw::PbxExtension *caller_ext =
+                app.router->identify_caller(br_str(remote_uri.user),
+                                            br_str(remote_uri.host));
+            if (caller_ext && rr.kind == sipgw::RouteResult::NONE) {
+                std::string cli = caller_ext->outbound_cli.empty()
+                                ? caller_ext->extension : caller_ext->outbound_cli;
+                std::cout << "\n[PBX] extension " << caller_ext->extension
+                          << " -> PSTN " << user << " cli=" << cli << std::flush;
+                B2BPair *p = new B2BPair();
+                p->inbound_id = call_id;
+                p->caller = cli;
+                p->original_called = user;
+                app.b2b_by_id[call_id] = p;
+                if (caller_ext->record_calls)
+                    app.media.start_recording(call_id, caller_ext->tenant_id,
+                                              cli, user);
+                if (!pbx_dial_target(p, user)) {
+                    b2b_unlink(call_id);
+                    agent->end_call(call_id);
+                }
+                return;
             }
         }
 
@@ -927,6 +989,7 @@ public:
                             const std::string &reason) {
         std::cout << "\n[CALL] ended " << call_id << " cause=" << cause
                   << " " << reason << std::flush;
+        app.media.on_call_ended(call_id);
 
         std::map<std::string, std::string>::iterator pit = app.b2b_peer.find(call_id);
         if (pit != app.b2b_peer.end()) {
@@ -1289,6 +1352,11 @@ static void pbx_qualify_tick() {
     app.qualify_timer->wait(boost::bind(&pbx_qualify_tick));
 }
 
+static void on_rtp_tap(const std::string &call_id, int direction,
+                       const uint8_t *payload, size_t len, uint8_t pt) {
+    app.media.on_rtp(call_id, direction, payload, len, pt);
+}
+
 static void expire_tick() {
     app.registrar->expire_bindings();
     app.expiry_timer->expires_from_now(Timing::seconds(30));
@@ -1314,6 +1382,8 @@ int main(int argc, char *argv[]) {
     }
 
     SIP_GW_TYPE = app.cfg.sip_gw_type;
+    SIP_AGENT_DEBUG = app.cfg.sip_debug;
+    SIP_LOG_ENABLED = app.cfg.sip_log;
     RTP_LATCH_MODE = app.cfg.rtp_latch_mode;
     capacity = app.cfg.capacity;
     memset(portnumber, 0, sizeof(portnumber));
@@ -1368,6 +1438,17 @@ int main(int argc, char *argv[]) {
         app.registrar->load_extensions(app.store.all_extensions());
         app.registrar->set_binding_change_handler(&on_binding_change);
         app.router = new sipgw::ExtensionRouter(app.store, *app.registrar);
+        if (!app.store.db_trunks().empty()) {
+            app.cfg.providers = app.store.db_trunks();
+            std::cout << "\nPBX: using " << app.cfg.providers.size()
+                      << " SIP trunks from database" << std::flush;
+        }
+        SIP_AGENT_DEBUG = app.store.settings().sip_debug;
+        SIP_LOG_ENABLED = app.store.settings().sip_log;
+        if (!app.store.settings().rtp_record_dir.empty())
+            app.cfg.rtp_record_dir = app.store.settings().rtp_record_dir;
+        if (!app.store.settings().media_dir.empty())
+            app.cfg.media_dir = app.store.settings().media_dir;
 
         // Restore surviving bindings so a restart does not black-hole every
         // phone until its next REGISTER.
@@ -1411,6 +1492,11 @@ int main(int argc, char *argv[]) {
     g_callback.agent = app.agent;
     app.agent->set_register_handler(&on_register);
     app.agent->set_register_outcome_handler(&on_register_outcome);
+    app.agent->set_rtp_tap(&on_rtp_tap);
+    app.media.init(app.io, app.agent.get(), app.db,
+                   app.cfg.rtp_record_dir, app.cfg.media_dir);
+    if (!app.cfg.providers.empty())
+        sipgw::apply_trunk_globals(app.cfg.providers[0], app.cfg.sip_gw_type);
 
     SIPError bind_err;
     if (!app.agent->bind(bind_err)) {

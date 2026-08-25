@@ -73,6 +73,12 @@ uint32_t seq_value=10000;
 /* Alert Notification Changes End*/
 
 int SIP_GW_TYPE=0;
+bool SIP_AGENT_DEBUG = false;
+bool SIP_LOG_ENABLED = true;
+std::string SIP_CODEC_PREFS = "PCMA,PCMU";
+typedef void (*RtpTapFn)(const std::string &call_id, int direction,
+                         const uint8_t *payload, size_t len, uint8_t pt);
+RtpTapFn g_rtp_tap = NULL;
 int SIP_LISTEN_PORT=0;
 uint32_t capacity=0;
 int portnumber[MAX_PORTS];
@@ -144,7 +150,6 @@ uint32_t dialoutcallcount=0;
 uint32_t incomingcallcount=0;
 uint32_t call_id_value= 0;
 uint32_t seq_value=0;
-static const bool SIP_AGENT_DEBUG = true;
 static unsigned int _s_rand=0;
 string int2str(int val);
 string find_cause(ByteRange str);
@@ -370,7 +375,7 @@ private :
 	uint32_t sip_call_id_value;
 	/*-------------------------- Changed during Reliance Load test - 13Sep2017 ------------------------ */
 	
-  std::string cause_;
+    std::string cause_;
   std::string text_;
 
  /***** Health Check *****/
@@ -379,6 +384,8 @@ private :
   Timer::Pointer health_chk_timer_;
   Timer::Pointer dialoutUserResponse_Wait_timer_;
  /***** Health Check *****/
+  int session_gw_type_;
+  std::string session_codec_prefs_;
 
 public :
     SIPSession(
@@ -397,11 +404,19 @@ public :
         pivotNumber_(pivotNumber), /*Merge*/
 	Expires_(0),
 	CallType(DIAL_IN_CALL), /*Dialin*/
-	health_chk_started_status_(0)
+	health_chk_started_status_(0),
+        session_gw_type_(SIP_GW_TYPE),
+        session_codec_prefs_(SIP_CODEC_PREFS)
     {}
 
     const std::string &call_id() const {
         return call_id_;
+    }
+
+    void activate_profile() {
+        SIP_GW_TYPE = session_gw_type_;
+        if (!session_codec_prefs_.empty())
+            SIP_CODEC_PREFS = session_codec_prefs_;
     }
 
     const SIPURI &remote_uri() const {
@@ -477,6 +492,14 @@ public :
 	begin_receive_rtp_remote();
 		return true;
 	}
+
+    // Play RTP toward the peer (caller) from a local media app (VM / bot).
+    void inject_peer_rtp(const SharedBuffer::Pointer &buffer, size_t n) {
+        if (!udp_socket_rtp_local_ || n == 0) return;
+        send_rtp_packet(relay_rtp_remote_end_point_,
+                        buffer->bytes().subrange_to(n), buffer,
+                        udp_socket_rtp_local_);
+    }
 	void begin_receive_rtp_local()
 	{
 		if( (state_ == ENDED) || (state_ == END_INITIATED) )
@@ -596,6 +619,9 @@ public :
 		   because anything behind NAT advertises its private address.
 		   Latch the return path onto the observed source. */
 		maybe_latch_rtp(from_end_point, bytes, bytes_received);
+		if (g_rtp_tap && bytes_received > 12)
+			g_rtp_tap(call_id_, 0, (const uint8_t *)bytes.begin() + 12,
+			          bytes_received - 12, ((const uint8_t *)bytes.begin())[1] & 0x7f);
 		send_rtp_packet(relay_rtp_local_end_point_,bytes,buffer,udp_socket_rtp_remote_);
 
 		begin_receive_rtp_local();
@@ -612,6 +638,9 @@ public :
 			return;
 		}
 		ByteRange bytes = buffer->bytes().subrange_to(bytes_received);
+		if (g_rtp_tap && bytes_received > 12)
+			g_rtp_tap(call_id_, 1, (const uint8_t *)bytes.begin() + 12,
+			          bytes_received - 12, ((const uint8_t *)bytes.begin())[1] & 0x7f);
 		send_rtp_packet(relay_rtp_remote_end_point_,bytes,buffer,udp_socket_rtp_local_);
 		begin_receive_rtp_remote();
 	}
@@ -2052,6 +2081,7 @@ string int2hex(unsigned int val, bool lowercase)
 }
 
      void send_register_request() {
+        activate_profile();
         SharedBuffer::Pointer buffer = new SharedBuffer(2048);
         BufferWriter buffer_writer(buffer->bytes());
         SIPWriter sip_writer(buffer_writer.stream());
@@ -2079,6 +2109,7 @@ string int2hex(unsigned int val, bool lowercase)
    }
 
     void send_invite_request() {
+        activate_profile();
         SharedBuffer::Pointer buffer = new SharedBuffer(2048);
         BufferWriter buffer_writer(buffer->bytes());
         SIPWriter sip_writer(buffer_writer.stream());
@@ -3453,6 +3484,16 @@ public :
         SharedBuffer::Pointer buffer = new SharedBuffer(msg.size());
         memcpy(buffer->bytes().begin(), msg.data(), msg.size());
         send_packet(to, buffer->bytes(), buffer);
+    }
+
+    void set_rtp_tap(RtpTapFn fn) { g_rtp_tap = fn; }
+
+    bool inject_peer_rtp(const std::string &call_id,
+                         const SharedBuffer::Pointer &buffer, size_t n) {
+        SessionMap::iterator si = sessions_.find(call_id);
+        if (si == sessions_.end()) return false;
+        si->second->inject_peer_rtp(buffer, n);
+        return true;
     }
 
 private :

@@ -2,6 +2,8 @@
 #define __TELEPHONY_SIP_WRITER_HPP
 
 #include <cstring>
+#include <cctype>
+#include <string>
 #include <util/WritableBuffer.hpp>
 #include <misc/Helpers.hpp>
 
@@ -24,6 +26,7 @@ extern int Default_DTMF_Payload;
 extern int DTMF_Payload1;
 extern int DTMF_Payload2;
 extern int Default_RTP_Payload;
+extern std::string SIP_CODEC_PREFS;
 extern int Health_chk_min_se_in_sec_;
 extern int Health_chk_Session_Expires_duration_in_sec_;
 extern int Health_chk_msg_header_;
@@ -45,6 +48,23 @@ public :
     SIPWriter(std::ostream &out)
         : BaseWriter(out)
     {}
+
+    static bool pref_has(const char *name) {
+        std::string p = SIP_CODEC_PREFS;
+        for (size_t i = 0; i < p.size(); ++i)
+            p[i] = (char)tolower((unsigned char)p[i]);
+        std::string n(name);
+        for (size_t i = 0; i < n.size(); ++i)
+            n[i] = (char)tolower((unsigned char)n[i]);
+        return p.find(n) != std::string::npos;
+    }
+
+    void write_extra_codec_rtpmaps(SDPWriter &sdp) {
+        if (pref_has("g722"))
+            sdp.begin('a').param("rtpmap:9").param("G722/8000").end();
+        if (pref_has("opus"))
+            sdp.begin('a').param("rtpmap:111").param("opus/48000/2").end();
+    }
 
     void write_request_line(const char *method, const SIPURI &target_uri) {
         write_string(method);
@@ -627,9 +647,12 @@ public :
 	        sdp.begin('a').param("rtpmap:101").param("telephone-event/8000").end();
         	sdp.begin('a').param("ptime:20").end();
 	        sdp.begin('a').param("fmtp:101 0-15").end();*/
-		     .param("RTP/AVP").param(Default_RTP_Payload).param(Default_DTMF_Payload).end();
+		     .param("RTP/AVP").param(Default_RTP_Payload);
+                if (pref_has("g722")) sdp.param("9");
+                sdp.param(Default_DTMF_Payload).end();
 		sdp.begin('a').param("rtpmap:").param_without_space(Default_RTP_Payload).param("PCMA/8000").end();
                 sdp.begin('a').param("rtpmap:").param_without_space(Default_DTMF_Payload).param("telephone-event/8000").end();
+                write_extra_codec_rtpmaps(sdp);
                 sdp.begin('a').param("ptime:20").end();
                 sdp.begin('a').param("fmtp:").param_without_space(Default_DTMF_Payload).param("0-15").end();
 

@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS pbx_extension (
     cf_no_answer        VARCHAR(64)  NOT NULL DEFAULT '',
     cf_unreachable      VARCHAR(64)  NOT NULL DEFAULT '',
     vm_enabled          BOOLEAN      NOT NULL DEFAULT FALSE,
+    record_calls        BOOLEAN      NOT NULL DEFAULT FALSE,
+    agent_label         VARCHAR(64)  NOT NULL DEFAULT '',
 
     updated_at          TIMESTAMPTZ  NOT NULL DEFAULT now(),
     CONSTRAINT pbx_extension_aor_uniq UNIQUE (tenant_id, extension, sip_domain)
@@ -96,10 +98,12 @@ CREATE TABLE IF NOT EXISTS pbx_did (
     destination       VARCHAR(64)  NOT NULL,
     enabled           BOOLEAN      NOT NULL DEFAULT TRUE,
     description       VARCHAR(128) NOT NULL DEFAULT '',
+    match_from        VARCHAR(32)  NOT NULL DEFAULT '',
+    match_to          VARCHAR(32)  NOT NULL DEFAULT '',
     updated_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
     CONSTRAINT pbx_did_uniq UNIQUE (tenant_id, did),
     CONSTRAINT pbx_did_dest_type_chk CHECK (destination_type IN
-        ('extension','application','provider','voicemail'))
+        ('extension','application','provider','voicemail','voicebot'))
 );
 
 CREATE INDEX IF NOT EXISTS pbx_did_lookup_idx ON pbx_did (did, enabled);
@@ -176,5 +180,73 @@ CREATE TABLE IF NOT EXISTS pbx_voicemail_message (
 
 CREATE INDEX IF NOT EXISTS pbx_vm_msg_box_idx
     ON pbx_voicemail_message (box_id, is_new);
+
+-- ---------------------------------------------------------------------
+-- Tenant limits + SIP trunks (max 5 per tenant, enforced in app + CHECK)
+-- ---------------------------------------------------------------------
+ALTER TABLE pbx_tenant ADD COLUMN IF NOT EXISTS max_agents INT NOT NULL DEFAULT 50;
+ALTER TABLE pbx_tenant ADD COLUMN IF NOT EXISTS max_trunks SMALLINT NOT NULL DEFAULT 5;
+ALTER TABLE pbx_extension ADD COLUMN IF NOT EXISTS record_calls BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE pbx_extension ADD COLUMN IF NOT EXISTS agent_label VARCHAR(64) NOT NULL DEFAULT '';
+ALTER TABLE pbx_did ADD COLUMN IF NOT EXISTS match_from VARCHAR(32) NOT NULL DEFAULT '';
+ALTER TABLE pbx_did ADD COLUMN IF NOT EXISTS match_to VARCHAR(32) NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS pbx_sip_trunk (
+    trunk_id            BIGSERIAL PRIMARY KEY,
+    tenant_id           INT          NOT NULL REFERENCES pbx_tenant(tenant_id),
+    name                VARCHAR(64)  NOT NULL,
+    sip_proxy_host      VARCHAR(128) NOT NULL,
+    sip_proxy_port      INT          NOT NULL DEFAULT 5060,
+    sip_domain          VARCHAR(128) NOT NULL DEFAULT '',
+    outbound_proxy_host VARCHAR(128) NOT NULL DEFAULT '',
+    outbound_proxy_port INT          NOT NULL DEFAULT 0,
+    register_required   BOOLEAN      NOT NULL DEFAULT TRUE,
+    auth_username       VARCHAR(128) NOT NULL DEFAULT '',
+    auth_password       VARCHAR(128) NOT NULL DEFAULT '',
+    auth_realm          VARCHAR(128) NOT NULL DEFAULT '',
+    register_expires    INT          NOT NULL DEFAULT 3600,
+    pivot_number        VARCHAR(32)  NOT NULL DEFAULT '',
+    profile             VARCHAR(32)  NOT NULL DEFAULT 'generic',
+    codec_prefs         VARCHAR(64)  NOT NULL DEFAULT 'PCMA,PCMU',
+    register_dids       TEXT         NOT NULL DEFAULT '',
+    enabled             BOOLEAN      NOT NULL DEFAULT TRUE,
+    CONSTRAINT pbx_sip_trunk_uniq UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS pbx_recording (
+    recording_id  BIGSERIAL PRIMARY KEY,
+    tenant_id     INT          NOT NULL REFERENCES pbx_tenant(tenant_id),
+    call_id       VARCHAR(160) NOT NULL DEFAULT '',
+    caller        VARCHAR(64)  NOT NULL DEFAULT '',
+    callee        VARCHAR(64)  NOT NULL DEFAULT '',
+    audio_path    TEXT         NOT NULL,
+    duration_sec  INT          NOT NULL DEFAULT 0,
+    created_at    TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS pbx_voicebot (
+    bot_id        BIGSERIAL PRIMARY KEY,
+    tenant_id     INT          NOT NULL REFERENCES pbx_tenant(tenant_id),
+    name          VARCHAR(64)  NOT NULL,
+    stt_url       TEXT         NOT NULL DEFAULT '',
+    tts_url       TEXT         NOT NULL DEFAULT '',
+    llm_url       TEXT         NOT NULL DEFAULT '',
+    match_from    VARCHAR(32)  NOT NULL DEFAULT '',
+    match_to      VARCHAR(32)  NOT NULL DEFAULT '',
+    enabled       BOOLEAN      NOT NULL DEFAULT TRUE,
+    CONSTRAINT pbx_voicebot_uniq UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS pbx_gateway_settings (
+    settings_id      SMALLINT PRIMARY KEY DEFAULT 1,
+    sip_log_enabled  BOOLEAN NOT NULL DEFAULT TRUE,
+    sip_debug        BOOLEAN NOT NULL DEFAULT FALSE,
+    rtp_record_dir   TEXT    NOT NULL DEFAULT '/var/lib/sipgw/recordings',
+    media_dir        TEXT    NOT NULL DEFAULT '/var/lib/sipgw/media',
+    admin_token      VARCHAR(128) NOT NULL DEFAULT ''
+);
+
+INSERT INTO pbx_gateway_settings (settings_id)
+VALUES (1) ON CONFLICT (settings_id) DO NOTHING;
 
 COMMIT;

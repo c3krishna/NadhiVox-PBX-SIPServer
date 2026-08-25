@@ -36,6 +36,7 @@
 #include <nitro/Timer.hpp>
 #include <telephony/SIPAgent.hpp>
 #include <telephony/SIPURI.hpp>
+#include <telephony/SipTrunkProfile.hpp>
 #include <misc/Helpers.hpp>
 #include <netdb.h>
 #include <arpa/inet.h>
@@ -153,6 +154,7 @@ private:
 
     void attempt_register(DIDState &st) {
         log("REGISTERING " + st.did);
+        sipgw::apply_trunk_globals(sp_, SIP_GW_TYPE);
 
         // Build URIs over persistent DIDState/config strings (SIPURI holds
         // ByteRanges, so the backing strings must outlive the call).
@@ -191,7 +193,9 @@ private:
         st.call_id = agent_->Register_request(
             contact_uri, remote_ep, remote_uri, local_uri,
             local_rtp_ep, st.call_id, local_tag, header,
-            sp_.register_expires);
+            sipgw::profile_expires_override(
+                sipgw::profile_to_gw_type(sp_.profile, SIP_GW_TYPE),
+                sp_.register_expires));
     }
 
     void schedule_reregister(DIDState &st) {

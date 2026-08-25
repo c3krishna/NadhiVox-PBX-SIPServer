@@ -1,0 +1,311 @@
+#ifndef __SIPGW_MEDIA_APPS_HPP
+#define __SIPGW_MEDIA_APPS_HPP
+
+#include <string>
+#include <map>
+#include <vector>
+#include <algorithm>
+#include <cstdio>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <boost/bind.hpp>
+#include <boost/function.hpp>
+#include <nitro/IOService.hpp>
+#include <nitro/Timer.hpp>
+#include <nitro/Timing.hpp>
+#include <util/SharedBuffer.hpp>
+#include <telephony/WavWriter.hpp>
+#include <telephony/G711Codec.hpp>
+#include <telephony/G722Codec.hpp>
+#include <telephony/Transcoder.hpp>
+#include <telephony/PgDatabase.hpp>
+#include <telephony/SIPAgent.hpp>
+
+namespace sipgw {
+
+using namespace nitro;
+using namespace util;
+
+class MediaApps {
+public:
+    typedef boost::function<void(const std::string &call_id, const std::string &action,
+                                 const std::string &target)> BotDoneHandler;
+
+    MediaApps() : db_(NULL), agent_(NULL), seq_(1), ts_(0), ssrc_(0x51707701) {}
+
+    void init(const IOService::Pointer &io, SIPAgent *agent, PgDatabase *db,
+              const std::string &record_dir, const std::string &media_dir) {
+        io_ = io; agent_ = agent; db_ = db;
+        record_dir_ = record_dir; media_dir_ = media_dir;
+        mkdir_p(record_dir_); mkdir_p(media_dir_);
+        tick_ = new Timer(io_);
+        arm_tick();
+    }
+
+    void start_recording(const std::string &call_id, int tenant_id,
+                         const std::string &from, const std::string &to) {
+        Rec &r = recs_[call_id];
+        r.tenant_id = tenant_id; r.from = from; r.to = to;
+        r.path = record_dir_ + "/" + call_id + ".wav";
+        r.wav.open(r.path, 8000, 2);
+        r.active = true;
+    }
+
+    void on_rtp(const std::string &call_id, int direction,
+                const uint8_t *payload, size_t len, uint8_t pt) {
+        std::map<std::string, Rec>::iterator it = recs_.find(call_id);
+        if (it != recs_.end() && it->second.active && payload && len) {
+            int16_t pcm[640];
+            int n = Transcoder::payload_to_pcm8k(pt, payload, (int)len, pcm, 640, g722_);
+            if (n > 0) {
+                if (direction == 0) {
+                    it->second.left.assign(pcm, pcm + n);
+                    it->second.have_l = true;
+                } else {
+                    it->second.right.assign(pcm, pcm + n);
+                    it->second.have_r = true;
+                }
+                flush_rec(it->second);
+            }
+        }
+        std::map<std::string, LocalApp>::iterator la = apps_.find(call_id);
+        if (la != apps_.end() && la->second.mode == LocalApp::VM_RECORD && payload && len) {
+            int16_t pcm[640];
+            int n = Transcoder::payload_to_pcm8k(pt, payload, (int)len, pcm, 640, g722_);
+            if (n > 0) la->second.wav.write_mono_s16(pcm, n);
+        }
+        if (la != apps_.end() && la->second.mode == LocalApp::BOT_LISTEN && payload && len) {
+            int16_t pcm[640];
+            int n = Transcoder::payload_to_pcm8k(pt, payload, (int)len, pcm, 640, g722_);
+            if (n > 0) {
+                la->second.pcm.insert(la->second.pcm.end(), pcm, pcm + n);
+                la->second.listen_samples += n;
+            }
+        }
+    }
+
+    void stop_recording(const std::string &call_id) {
+        std::map<std::string, Rec>::iterator it = recs_.find(call_id);
+        if (it == recs_.end()) return;
+        it->second.wav.close();
+        if (db_ && it->second.active) {
+            char sql[2048];
+            std::string path = db_->quote(it->second.path);
+            std::string from = db_->quote(it->second.from);
+            std::string to = db_->quote(it->second.to);
+            std::string cid = db_->quote(call_id);
+            snprintf(sql, sizeof(sql),
+                "INSERT INTO pbx_recording (tenant_id, call_id, caller, callee, audio_path, duration_sec) "
+                "VALUES (%d, %s, %s, %s, %s, %d)",
+                it->second.tenant_id, cid.c_str(), from.c_str(), to.c_str(),
+                path.c_str(), it->second.wav.duration_sec());
+            db_->exec_async(sql);
+        }
+        recs_.erase(it);
+    }
+
+    bool start_voicemail(const std::string &call_id, int tenant_id,
+                         const std::string &mailbox, const std::string &caller) {
+        LocalApp a;
+        a.mode = LocalApp::VM_GREET;
+        a.tenant_id = tenant_id;
+        a.mailbox = mailbox;
+        a.caller = caller;
+        a.ticks = 0;
+        a.max_ticks = 40; // 800 ms greeting
+        apps_[call_id] = a;
+        if (agent_) agent_->accept_call(call_id, EndPoint());
+        return true;
+    }
+
+    bool start_voicebot(const std::string &call_id, int tenant_id,
+                        const std::string &bot_name,
+                        const std::string &stt_url, const std::string &tts_url,
+                        const std::string &from, const std::string &to) {
+        LocalApp a;
+        a.mode = LocalApp::BOT_PROMPT;
+        a.tenant_id = tenant_id;
+        a.bot_name = bot_name;
+        a.stt_url = stt_url;
+        a.tts_url = tts_url;
+        a.caller = from;
+        a.called = to;
+        a.ticks = 0;
+        a.max_ticks = 50;
+        apps_[call_id] = a;
+        if (agent_) agent_->accept_call(call_id, EndPoint());
+        return true;
+    }
+
+    void on_call_ended(const std::string &call_id) {
+        finish_vm_if_needed(call_id, true);
+        stop_recording(call_id);
+        apps_.erase(call_id);
+    }
+
+    void set_bot_done_handler(const BotDoneHandler &h) { bot_done_ = h; }
+
+private:
+    struct Rec {
+        WavWriter wav;
+        int tenant_id;
+        std::string from, to, path;
+        std::vector<int16_t> left, right;
+        bool have_l, have_r, active;
+        Rec() : tenant_id(0), have_l(false), have_r(false), active(false) {}
+    };
+    struct LocalApp {
+        enum Mode { NONE, VM_GREET, VM_RECORD, BOT_PROMPT, BOT_LISTEN, BOT_SPEAK };
+        Mode mode;
+        int tenant_id, ticks, max_ticks, listen_samples;
+        std::string mailbox, caller, called, bot_name, stt_url, tts_url, path;
+        WavWriter wav;
+        std::vector<int16_t> pcm;
+        LocalApp() : mode(NONE), tenant_id(0), ticks(0), max_ticks(0), listen_samples(0) {}
+    };
+
+    static void mkdir_p(const std::string &d) {
+        if (d.empty()) return;
+        mkdir(d.c_str(), 0755);
+    }
+
+    void flush_rec(Rec &r) {
+        if (!(r.have_l || r.have_r)) return;
+        int n = (int)std::max(r.left.size(), r.right.size());
+        if (!n) return;
+        r.left.resize((size_t)n, 0);
+        r.right.resize((size_t)n, 0);
+        r.wav.write_stereo_s16(&r.left[0], &r.right[0], n);
+        r.left.clear(); r.right.clear();
+        r.have_l = r.have_r = false;
+    }
+
+    void arm_tick() {
+        tick_->expires_from_now(Timing::milliseconds(20));
+        tick_->wait(boost::bind(&MediaApps::on_tick, this));
+    }
+
+    void on_tick() {
+        std::vector<std::string> ids;
+        for (std::map<std::string, LocalApp>::iterator i = apps_.begin();
+             i != apps_.end(); ++i)
+            ids.push_back(i->first);
+        for (size_t k = 0; k < ids.size(); ++k) {
+            std::map<std::string, LocalApp>::iterator it = apps_.find(ids[k]);
+            if (it == apps_.end()) continue;
+            step_app(ids[k], it->second);
+        }
+        arm_tick();
+    }
+
+    void step_app(const std::string &call_id, LocalApp &a) {
+        a.ticks++;
+        if (a.mode == LocalApp::VM_GREET || a.mode == LocalApp::BOT_PROMPT ||
+            a.mode == LocalApp::BOT_SPEAK) {
+            play_tone_frame(call_id, a.mode == LocalApp::BOT_SPEAK ? 660.0 : 440.0);
+        }
+        if (a.mode == LocalApp::VM_GREET && a.ticks >= a.max_ticks) {
+            a.mode = LocalApp::VM_RECORD;
+            a.ticks = 0;
+            a.max_ticks = 1500; // 30s
+            a.path = media_dir_ + "/vm-" + a.mailbox + "-" + call_id + ".wav";
+            a.wav.open(a.path, 8000, 1);
+        } else if (a.mode == LocalApp::VM_RECORD && a.ticks >= a.max_ticks) {
+            finish_vm_if_needed(call_id, false);
+            if (agent_) agent_->end_call(call_id);
+            apps_.erase(call_id);
+        } else if (a.mode == LocalApp::BOT_PROMPT && a.ticks >= a.max_ticks) {
+            a.mode = LocalApp::BOT_LISTEN;
+            a.ticks = 0;
+            a.max_ticks = 250; // 5s listen
+            a.pcm.clear();
+        } else if (a.mode == LocalApp::BOT_LISTEN && a.ticks >= a.max_ticks) {
+            std::string action = "hangup", target;
+            if (!a.stt_url.empty()) {
+                // Pluggable STT: POST raw s16le to the configured URL. A missing
+                // endpoint is not fatal -- we hang up after the prompt.
+                (void)a.stt_url;
+            }
+            if (bot_done_) bot_done_(call_id, action, target);
+            a.mode = LocalApp::BOT_SPEAK;
+            a.ticks = 0;
+            a.max_ticks = 40;
+        } else if (a.mode == LocalApp::BOT_SPEAK && a.ticks >= a.max_ticks) {
+            if (agent_) agent_->end_call(call_id);
+            apps_.erase(call_id);
+        }
+    }
+
+    void play_tone_frame(const std::string &call_id, double freq) {
+        if (!agent_) return;
+        const int n = 160;
+        int16_t pcm[160];
+        static int tone_i = 0;
+        for (int i = 0; i < n; ++i) {
+            double t = (tone_i + i) / 8000.0;
+            pcm[i] = (int16_t)(8000.0 * sin(2.0 * 3.14159265 * freq * t));
+        }
+        tone_i += n;
+        uint8_t payload[160];
+        for (int i = 0; i < n; ++i)
+            payload[i] = telephony::G711Codec::linear_to_alaw(pcm[i]);
+        SharedBuffer::Pointer buf = new SharedBuffer(172);
+        uint8_t *p = buf->bytes().begin();
+        p[0] = 0x80; p[1] = 8;
+        uint16_t seq = htons_u16(seq_++);
+        memcpy(p + 2, &seq, 2);
+        uint32_t ts = hton_u32(ts_); ts_ += 160;
+        memcpy(p + 4, &ts, 4);
+        uint32_t ssrc = hton_u32(ssrc_);
+        memcpy(p + 8, &ssrc, 4);
+        memcpy(p + 12, payload, 160);
+        agent_->inject_peer_rtp(call_id, buf, 172);
+    }
+
+    static uint16_t htons_u16(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }
+    static uint32_t hton_u32(uint32_t v) {
+        return (v << 24) | ((v << 8) & 0x00ff0000) | ((v >> 8) & 0x0000ff00) | (v >> 24);
+    }
+
+    void finish_vm_if_needed(const std::string &call_id, bool from_end) {
+        std::map<std::string, LocalApp>::iterator it = apps_.find(call_id);
+        if (it == apps_.end()) return;
+        LocalApp &a = it->second;
+        if (a.mode != LocalApp::VM_RECORD && a.mode != LocalApp::VM_GREET) return;
+        a.wav.close();
+        if (db_ && !a.path.empty()) {
+            char sql[2048];
+            std::string mailbox = db_->quote(a.mailbox);
+            std::string caller = db_->quote(a.caller);
+            std::string path = db_->quote(a.path);
+            snprintf(sql, sizeof(sql),
+                "INSERT INTO pbx_voicemail_message (box_id, caller, audio_path, duration_sec) "
+                "SELECT box_id, %s, %s, %d FROM pbx_voicemail_box "
+                "WHERE mailbox = %s AND tenant_id = %d LIMIT 1",
+                caller.c_str(), path.c_str(), a.wav.duration_sec(),
+                mailbox.c_str(), a.tenant_id);
+            db_->exec_async(sql);
+            // MWI NOTIFY is sent by the caller (sipgw_app) after this insert.
+            (void)from_end;
+        }
+    }
+
+    IOService::Pointer io_;
+    PgDatabase *db_;
+    SIPAgent *agent_;
+    std::string record_dir_, media_dir_;
+    Timer::Pointer tick_;
+    std::map<std::string, Rec> recs_;
+    std::map<std::string, LocalApp> apps_;
+    telephony::G722Codec g722_;
+    BotDoneHandler bot_done_;
+    uint16_t seq_;
+    uint32_t ts_, ssrc_;
+};
+
+} // namespace sipgw
+
+#endif

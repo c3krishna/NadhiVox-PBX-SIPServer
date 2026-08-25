@@ -76,3 +76,15 @@ VALUES
     (1, '1014', 'worktual.tech', 'Call limit test', 'worktual.tech',
      'secret1014', TRUE, TRUE, 600, 20, FALSE, '', '1002', '', '', 1)
 ON CONFLICT (tenant_id, extension, sip_domain) DO NOTHING;
+
+INSERT INTO pbx_voicemail_box (tenant_id, mailbox, email)
+VALUES (1, '1003', '1003@worktual.tech')
+ON CONFLICT (tenant_id, mailbox) DO NOTHING;
+
+INSERT INTO pbx_did (tenant_id, did, destination_type, destination, description)
+VALUES (1, '918041999003', 'voicemail', '1003', 'VM for 1003')
+ON CONFLICT (tenant_id, did) DO NOTHING;
+
+INSERT INTO pbx_voicebot (tenant_id, name, match_to, stt_url, tts_url)
+VALUES (1, 'demo-bot', '918041999900', '', '')
+ON CONFLICT (tenant_id, name) DO NOTHING;

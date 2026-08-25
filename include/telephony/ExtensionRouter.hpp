@@ -61,13 +61,15 @@ struct RouteResult {
         EXTENSION_OFFLINE,  // extension exists but has no live binding
         APPLICATION,    // named [application.*] peer
         PROVIDER,       // named [provider.*] peer
-        VOICEMAIL       // Phase 2
+        VOICEMAIL,
+        VOICEBOT
     };
 
     Kind kind;
     const PbxExtension *extension;      // set for EXTENSION / EXTENSION_OFFLINE
     std::string peer_name;              // set for APPLICATION / PROVIDER
     std::string mailbox;                // set for VOICEMAIL
+    std::string bot_name;               // set for VOICEBOT
     std::vector<ContactTarget> targets; // set for EXTENSION
     std::string matched_did;            // non-empty when a DID rule matched
 
@@ -83,19 +85,28 @@ public:
     // Main entry. 'called' is the user part of the request-URI / To.
     // 'domain' is the host part, used only to disambiguate AoRs.
     // -----------------------------------------------------------------
-    RouteResult route(const std::string &called, const std::string &domain) const {
+    RouteResult route(const std::string &called, const std::string &domain,
+                      const std::string &from = "") const {
         RouteResult r;
         if (called.empty()) return r;
+
+        int tenant_id = 0;
+        const PbxTenant *tn = store_.find_tenant_by_domain(domain);
+        if (tn) tenant_id = tn->tenant_id;
 
         // 1. Direct extension dial ------------------------------------
         const PbxExtension *e = NULL;
         if (!domain.empty()) e = store_.find_by_aor(called + "@" + domain);
+        if (!e && tenant_id) e = store_.find_by_extension(called, tenant_id);
         if (!e) e = store_.find_by_extension(called);
         if (e) return build_extension_result(*e);
 
         // 2. DID mapping ----------------------------------------------
         const PbxDid *d = store_.find_did(called);
         if (d) {
+            bool from_ok = d->match_from.empty() || from.empty() || d->match_from == from;
+            bool to_ok = d->match_to.empty() || d->match_to == called;
+            if (from_ok && to_ok) {
             r.matched_did = d->did;
             if (d->destination_type == "extension") {
                 const PbxExtension *de = store_.find_by_extension(d->destination);
@@ -124,6 +135,19 @@ public:
                 r.mailbox = d->destination;
                 return r;
             }
+            if (d->destination_type == "voicebot") {
+                r.kind = RouteResult::VOICEBOT;
+                r.bot_name = d->destination;
+                return r;
+            }
+            } // from_ok && to_ok
+        }
+
+        const PbxVoicebot *bot = store_.find_voicebot(from, called);
+        if (bot) {
+            r.kind = RouteResult::VOICEBOT;
+            r.bot_name = bot->name;
+            return r;
         }
 
         // 3. Nothing matched -- INI routing still owns this call.

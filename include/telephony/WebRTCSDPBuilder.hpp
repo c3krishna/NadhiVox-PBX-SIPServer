@@ -28,6 +28,8 @@ public:
         std::string dtls_fp_sha256;   // "AA:BB:..." from WebRTCMediaSession
         bool dtls_server;             // true => a=setup:passive (recommended)
         bool offer_opus;              // include PT 111
+        bool offer_g722;              // include PT 9
+        Params() : rtp_port(0), dtls_server(true), offer_opus(false), offer_g722(false) {}
     };
 
     static std::string build(const Params &p) {
@@ -48,10 +50,11 @@ public:
 
         // m-line: list Opus first when offered so browsers prefer it
         snprintf(buf, sizeof(buf),
-            "m=audio %u UDP/TLS/RTP/SAVPF %s8 0 101\r\n"
+            "m=audio %u UDP/TLS/RTP/SAVPF %s%s8 0 101\r\n"
             "c=IN IP4 %s\r\n"
             "a=rtcp:%u IN IP4 %s\r\n",
             p.rtp_port, p.offer_opus ? "111 " : "",
+            p.offer_g722 ? "9 " : "",
             p.public_ip.c_str(), p.rtp_port, p.public_ip.c_str());
         sdp += buf;
 
@@ -71,6 +74,8 @@ public:
         if (p.offer_opus)
             sdp += "a=rtpmap:111 opus/48000/2\r\n"
                    "a=fmtp:111 minptime=10;useinbandfec=1;stereo=0\r\n";
+        if (p.offer_g722)
+            sdp += "a=rtpmap:9 G722/8000\r\n";
         sdp += "a=rtpmap:8 PCMA/8000\r\n"
                "a=rtpmap:0 PCMU/8000\r\n"
                "a=rtpmap:101 telephone-event/8000\r\n"

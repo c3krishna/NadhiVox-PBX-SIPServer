@@ -119,4 +119,14 @@ short g711_mulaw_to_linear(unsigned char u_val) {
     return ((u_val & G711_SIGN_BIT) ? (G711_BIAS - t) : (t - G711_BIAS));
 }
 
+namespace telephony {
+class G711Codec {
+public:
+    static unsigned char linear_to_alaw(short v) { return g711_linear_to_alaw(v); }
+    static short alaw_to_linear(unsigned char v) { return g711_alaw_to_linear(v); }
+    static unsigned char linear_to_ulaw(short v) { return g711_linear_to_mulaw(v); }
+    static short ulaw_to_linear(unsigned char v) { return g711_mulaw_to_linear(v); }
+};
+}
+
 #endif

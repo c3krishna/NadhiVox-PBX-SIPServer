@@ -32,13 +32,17 @@ struct ServiceProviderConfig {
     bool         health_check_enabled;
     unsigned int health_check_interval_sec;
     std::vector<std::string> register_dids;
+    std::string  profile;          // generic|airtel|tata|reliance|vodafone|bsnl
+    int          sip_gw_type;      // 0 = derive from profile / gateway default
+    int          tenant_id;
 
     ServiceProviderConfig()
         : sp_id(0), sip_proxy_port(5060), outbound_proxy_port(0),
           register_required(true), register_expires(3600),
           reregister_interval_min(10), rtp_port_start(10000),
           rtp_port_end(20000), send_sdp_in_ringing(false),
-          health_check_enabled(false), health_check_interval_sec(60) {}
+          health_check_enabled(false), health_check_interval_sec(60),
+          sip_gw_type(0), tenant_id(0) {}
 };
 
 struct WebRTCConfig {
@@ -56,11 +60,12 @@ struct WebRTCConfig {
     bool         ice_lite;
     unsigned int rtp_port_start, rtp_port_end;
     bool         opus_enabled;
+    bool         g722_enabled;
 
     WebRTCConfig()
         : present(false), ws_listen_port(8089), turn_use_rest_auth(false),
           ice_lite(true), rtp_port_start(20000), rtp_port_end(30000),
-          opus_enabled(true), turn_transport("udp") {}
+          opus_enabled(true), turn_transport("udp"), g722_enabled(true) {}
 };
 
 struct SipAccountConfig {
@@ -128,6 +133,11 @@ struct Config {
     unsigned int  pbx_qualify_seconds;   // OPTIONS keepalive cadence
     bool          pbx_persist_bindings;  // write registrations to pbx_binding
     int           rtp_latch_mode;        // 0=off 1=latch-once 2=re-latch
+    bool          sip_log;
+    bool          sip_debug;
+    std::string   rtp_record_dir;
+    std::string   media_dir;
+    std::string   admin_token;
 
     // Defaults used when no [route.*] matches
     std::string   default_application;   // application name
@@ -146,7 +156,9 @@ struct Config {
           registrar_default_expires(3600), registrar_min_expires(60),
           db_enabled(false), pbx_refresh_seconds(60),
           pbx_qualify_seconds(30), pbx_persist_bindings(true),
-          rtp_latch_mode(1) {}
+          rtp_latch_mode(1), sip_log(true), sip_debug(false),
+          rtp_record_dir("/var/lib/sipgw/recordings"),
+          media_dir("/var/lib/sipgw/media") {}
 
     bool has_applications() const { return !applications.empty(); }
 
