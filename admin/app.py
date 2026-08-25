@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 CONN = os.environ.get(
     "SIPGW_DB",
-    "host=127.0.0.1 port=5432 user=postgres password=sipgwtest dbname=sipgw",
+    "host=127.0.0.1 port=5432 user=sipgw password=sipgwtest dbname=sipgw",
 )
 TOKEN = os.environ.get("SIPGW_ADMIN_TOKEN", "changeme")
 STATIC = os.path.join(os.path.dirname(__file__), "static")

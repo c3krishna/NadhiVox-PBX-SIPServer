@@ -146,6 +146,8 @@ bool parse_sdp_data(
 
     bool c_received = false;
     bool m_received = false;
+    sdp_data.is_pcmu_supported = false;
+    sdp_data.is_pcma_supported = false;
 
     while (ptr != end) {
         uint8_t *param_begin = ptr;

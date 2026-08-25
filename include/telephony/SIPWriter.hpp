@@ -969,7 +969,7 @@ public :
         write_header("From", from_uri, from_tag);
 	if( (SIP_GW_TYPE == SHARING_GW) || (SIP_GW_TYPE == RELIANCE_SIP) || (SIP_GW_TYPE == AIRTEL_SIP) || (SIP_GW_TYPE == BSNL_SIP) )
 	{
-        	write_header("Contact", from_uri);
+        	write_header("Contact", to_uri);
 	}
 	else if( (SIP_GW_TYPE == TATA_SIP) || (SIP_GW_TYPE == VODAFONE_SIP) )
 	{
@@ -1065,9 +1065,12 @@ public :
         const EndPoint &local_end_point,
         const ByteRange &call_id,
         uint32_t cseq_value,
-        const EndPoint &local_rtp_end_point
+        const EndPoint &local_rtp_end_point,
+        int answer_pt = -1
     ) {
         using namespace misc;
+        int pt = (answer_pt == 0 || answer_pt == 8) ? answer_pt : Default_RTP_Payload;
+        const char *codec_name = (pt == 0) ? "PCMU/8000" : "PCMA/8000";
 
         WritableBuffer<512> sdp_buffer;
         SDPWriter sdp(sdp_buffer.stream());
@@ -1201,8 +1204,8 @@ public :
 	        sdp.begin('a').param("rtpmap:8").param("PCMA/8000").end();
         	sdp.begin('a').param("rtpmap:101").param("telephone-event/8000").end();
 	        sdp.begin('a').param("ptime:20").end();*/
-		.param("RTP/AVP").param(Default_RTP_Payload).param(Default_DTMF_Payload).end();
-		 sdp.begin('a').param("rtpmap:").param_without_space(Default_RTP_Payload).param("PCMA/8000").end();
+		.param("RTP/AVP").param(pt).param(Default_DTMF_Payload).end();
+		 sdp.begin('a').param("rtpmap:").param_without_space(pt).param(codec_name).end();
 		 sdp.begin('a').param("rtpmap:").param_without_space(Default_DTMF_Payload).param("telephone-event/8000").end();
 		  sdp.begin('a').param("ptime:20").end();
 

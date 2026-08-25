@@ -386,6 +386,13 @@ private :
  /***** Health Check *****/
   int session_gw_type_;
   std::string session_codec_prefs_;
+    bool offer_pcmu_;
+    bool offer_pcma_;
+    int answer_pt_;
+    uint32_t invite_cseq_;
+    uint32_t via_store_count_;
+    std::string via_store_[5];
+    std::string dialog_contact_str_;
 
 public :
     SIPSession(
@@ -406,7 +413,12 @@ public :
 	CallType(DIAL_IN_CALL), /*Dialin*/
 	health_chk_started_status_(0),
         session_gw_type_(SIP_GW_TYPE),
-        session_codec_prefs_(SIP_CODEC_PREFS)
+        session_codec_prefs_(SIP_CODEC_PREFS),
+        offer_pcmu_(false),
+        offer_pcma_(false),
+        answer_pt_(8),
+        invite_cseq_(0),
+        via_store_count_(0)
     {}
 
     const std::string &call_id() const {
@@ -770,6 +782,11 @@ public :
             return false;
 
         state_ = INCOMING_RECEIVED;
+        invite_cseq_ = request.cseq_value;
+        via_store_count_ = request.via_count;
+        if (via_store_count_ > 5) via_store_count_ = 5;
+        for (uint32_t i = 0; i < via_store_count_; ++i)
+            via_store_[i] = bytes_to_string(request.via[i]);
         send_invite_ringing_response(invite_request);
 
         invite_request_ = invite_request;
@@ -783,12 +800,11 @@ public :
 	
     boost::posix_time::ptime timeLocal = boost::posix_time::second_clock::local_time();
 	std::cout<<"\n"<<timeLocal<<"\t Accept Call State  : "<<state_<<std::flush<<"\n";
-        //assert(state_ == INCOMING_RECEIVED);
-        if(state_ == INCOMING_RECEIVED)
+        if(state_ == INCOMING_RECEIVED || state_ == INCOMING_ACCEPTED)
 	{
-		//std::cout<<"\nvalid accept_call INCOMING_RECEIVED state\n";
         	state_ = INCOMING_ACCEPTED;
-	        local_rtp_end_point_ = local_rtp_end_point;
+	        if (local_rtp_end_point.port() != 0)
+	            local_rtp_end_point_ = local_rtp_end_point;
         	send_invite_ok_response(invite_request_);
 	        invite_request_ = SIPRequest();
 	        invite_request_owner_ = NULL;
@@ -1342,15 +1358,13 @@ public :
 			return false;*/
             }
             else if ((response.cseq_value == cseq_value) && (response.code == 200)) {
-                // success
-                // parse sdp
                 cancel_retry();
                 save_remote_tag(response);
                 const SIPResponse &r = response;
-                if (!process_remote_sdp(r.content_type, r.body, error))
-                    return false;
-                //send_ack_request(1);
-             //   send_ack_request(response.cseq_value);
+                if (!process_remote_sdp(r.content_type, r.body, error)) {
+                    std::cout << "\n 200 OK SDP parse failed; answering caller anyway: "
+                              << error.message() << std::flush;
+                }
                header_string_ = bytes_to_string(r.contact.display_name);
                 send_ack_request(response.cseq_value);
 		printf("\n SendACKRequestFor200OK \n");
@@ -1757,6 +1771,13 @@ private :
         SDPData sdp_data;
         if (!parse_sdp_data(body, sdp_data, error))
             return false;
+        offer_pcmu_ = sdp_data.is_pcmu_supported;
+        offer_pcma_ = sdp_data.is_pcma_supported;
+        // Answer with a codec the UAC actually offered. X-Lite often offers
+        // PCMU and not PCMA; answering 8/PCMA makes it drop the 200 without ACK.
+        if (offer_pcma_) answer_pt_ = 8;
+        else if (offer_pcmu_) answer_pt_ = 0;
+        else answer_pt_ = Default_RTP_Payload;
 	if(SIP_GW_TYPE == SHARING_GW)
 	{
 	        remote_rtp_end_point_ = EndPoint(
@@ -2430,118 +2451,56 @@ string int2hex(unsigned int val, bool lowercase)
         send_without_retry(sip_data, buffer);
 	}
 
+    // RFC 3261: ACK for 2xx is sent to the Contact of the 200 OK.
+    // parse_uri() stores ByteRanges into its input, so the string must
+    // outlive the SIPURI — keep it on the session.
+    SIPURI dialog_contact_uri() {
+        SIPURI u;
+        SIPError err;
+        std::string user = bytes_to_string(local_uri_.user);
+        if (user.empty()) user = "gw";
+        std::string host = local_end_point_.ip_address().to_string();
+        if (host.empty() || host == "0.0.0.0") host = local_ip;
+        unsigned short p = local_end_point_.port();
+        if (p == 0) p = 5060;
+        dialog_contact_str_ = "sip:" + user + "@" + host + ":" + int2str((int)p);
+        if (!parse_uri(string_to_bytes(dialog_contact_str_), u, err))
+            u = local_uri_;
+        return u;
+    }
+
     void send_invite_ok_response(const SIPRequest &request) {
         SharedBuffer::Pointer buffer = new SharedBuffer(2048);
         BufferWriter buffer_writer(buffer->bytes());
         SIPWriter sip_writer(buffer_writer.stream());
-	//std::cout<<"\nparameters when sending ok for invite callid:"<<call_id_<<"local_tag_"<<local_tag_<<"remote_tag"<<remote_tag_<<"\n";
-
-	if(SIP_GW_TYPE == AIRTEL_SIP || SIP_GW_TYPE == RELIANCE_SIP)
-	{
-		std::string str_sip_to_uri = "" ;
-
-		std::string Number = "" ;
-        	std::string target_uri_string = uri_to_string(remote_uri_);
-	        std::size_t idx1 = target_uri_string.find_first_of(":");
-		if(idx1 != std::string::npos)
-		{
-  			std::size_t idx2 = target_uri_string.find_first_of("@");
-  			if(idx2 != std::string::npos)
-			{	
-	        		Number = target_uri_string.substr(idx1+1, idx2-(idx1+1));
-			}
-			else
-			{	
-      				std::size_t idx3 = target_uri_string.find_first_of(">");
-	        		if(idx3 != std::string::npos)
-				{
-				Number = target_uri_string.substr(idx1+1, idx3-(idx1+1));
-				}
-			}
-		}
-
-	        //std::string contact_ = "sip:"+Number+"@"+local_ip;
-	        std::string contact_ = "sip:"+Number+"@"+local_ip;
-		ByteRange contact_byte_string = string_to_bytes(contact_);
-
-		SIPURI contact_uri1;
-		SIPError error;
-	
-	        if (!parse_uri(contact_byte_string, contact_uri1, error))
-        	    return;
-		boost::posix_time::ptime timeLocal = boost::posix_time::second_clock::local_time();
-		std::cout<<"\n"<<timeLocal<<"\t contact_ "<<contact_;
-	 
-		sip_writer.write_invite_ok_response(contact_uri1,
-        	    local_uri_, remote_uri_,
-	            string_to_bytes(local_tag_), string_to_bytes(remote_tag_),
-        	    request.via_count, request.via,
-	            local_end_point_, string_to_bytes(call_id_), request.cseq_value,
-        	    local_rtp_end_point_
-       		 );
-	//	std::cout<<"\nparameters when sending ok for invite"<<" contact_uri1_:"<<contact_uri1<<"local_uri:"<<local_uri_<<"remote_uri:"<<remote_uri_<<"csq value"<<request.cseq_value<<"local_rtp_end_point_"<<local_rtp_end_point_<<"\n";
-	}
-	else if(SIP_GW_TYPE == BSNL_SIP)
-	{
-		std::string str_sip_to_uri = "" ;
-
-		std::string Number = "" ;
-        	std::string target_uri_string = uri_to_string(remote_uri_);
-	        std::size_t idx1 = target_uri_string.find_first_of(":");
-		if(idx1 != std::string::npos)
-		{
-  			std::size_t idx2 = target_uri_string.find_first_of("@");
-  			if(idx2 != std::string::npos)
-			{	
-	        		Number = target_uri_string.substr(idx1+1, idx2-(idx1+1));
-			}
-			else
-			{	
-      				std::size_t idx3 = target_uri_string.find_first_of(">");
-	        		if(idx3 != std::string::npos)
-				{
-				Number = target_uri_string.substr(idx1+1, idx3-(idx1+1));
-				}
-			}
-		}
-
-
-
-	        //std::string contact_ = "sip:"+Number+"@"+local_ip;
-	        std::string contact_ = "sip:"+Number+"@"+local_ip;
-		ByteRange contact_byte_string = string_to_bytes(contact_);
-
-		SIPURI contact_uri1;
-		SIPError error;
-	
-	        if (!parse_uri(contact_byte_string, contact_uri1, error))
-        	    return;
-		std::cout<<"\n contact_ "<<contact_<<"URI"<<contact_uri1;
-	 
-		sip_writer.write_invite_ok_response(contact_uri1,
-        	    local_uri_, remote_uri_,
-	            string_to_bytes(local_tag_), string_to_bytes(remote_tag_),
-        	    request.via_count, request.via,
-	            local_end_point_, string_to_bytes(call_id_), request.cseq_value,
-        	    local_rtp_end_point_
-       		 );
-		std::cout<<"\nparameters when sending ok for invite"<<" contact_uri1_:"<<contact_uri1<<"local_uri:"<<local_uri_<<"remote_uri:"<<remote_uri_<<"csq value"<<request.cseq_value<<"local_rtp_end_point_"<<local_rtp_end_point_<<"\n";
-	}
-	else
-	{
-		 sip_writer.write_invite_ok_response(contact_uri_,
-                    local_uri_, remote_uri_,
-                    string_to_bytes(local_tag_), string_to_bytes(remote_tag_),
-                    request.via_count, request.via,
-                    local_end_point_, string_to_bytes(call_id_), request.cseq_value,
-                    local_rtp_end_point_
-                 );
-
-		std::cout<<"\nparameters when sending ok for invite"<<" contact_uri:"<<contact_uri_<<"local_uri:"<<local_uri_<<"remote_uri:"<<remote_uri_<<"csq value"<<request.cseq_value<<"local_rtp_end_point_"<<local_rtp_end_point_<<"\n";
-	}
+        SIPURI ok_contact = dialog_contact_uri();
+        ByteRange vias[5];
+        uint32_t nvia = via_store_count_;
+        if (nvia == 0 && request.via_count > 0) {
+            nvia = request.via_count;
+            if (nvia > 5) nvia = 5;
+            for (uint32_t i = 0; i < nvia; ++i)
+                vias[i] = request.via[i];
+        } else {
+            if (nvia > 5) nvia = 5;
+            for (uint32_t i = 0; i < nvia; ++i)
+                vias[i] = string_to_bytes(via_store_[i]);
+        }
+        uint32_t cseq = invite_cseq_ ? invite_cseq_ : request.cseq_value;
+        std::cout << "\n 200 OK Contact=" << dialog_contact_str_
+                  << " rtp=" << local_rtp_end_point_
+                  << " pt=" << answer_pt_
+                  << " vias=" << nvia
+                  << " cseq=" << cseq << std::flush;
+        sip_writer.write_invite_ok_response(ok_contact,
+            local_uri_, remote_uri_,
+            string_to_bytes(local_tag_), string_to_bytes(remote_tag_),
+            nvia, vias,
+            local_end_point_, string_to_bytes(call_id_), cseq,
+            local_rtp_end_point_, answer_pt_
+        );
         ByteRange sip_data = buffer_writer.written_bytes();
         send_with_retry(sip_data, buffer);
-        //send_with_retry(sip_data, buffer);
     }
 
     void send_cancel_ok_response(const SIPRequest &request) {
@@ -3474,6 +3433,16 @@ public :
         if (si == sessions_.end()) return EndPoint();
         // App injects toward the session's remote RTP bind (local_ip_address1_:port)
         return EndPoint(local_ip_address1_, si->second->get_rtp_port());
+    }
+    EndPoint peer_rtp_end_point(const std::string &call_id) {
+        SessionMap::iterator si = sessions_.find(call_id);
+        if (si == sessions_.end()) return EndPoint();
+        return si->second->get_local_rtp_end_point();
+    }
+    void set_rtp_relay(const std::string &call_id, const EndPoint &ep) {
+        SessionMap::iterator si = sessions_.find(call_id);
+        if (si == sessions_.end()) return;
+        si->second->set_relay_rtp_local_end_point(ep);
     }
 
     /* SIPGW-PBX: send a pre-built SIP message from the agent's own 5060

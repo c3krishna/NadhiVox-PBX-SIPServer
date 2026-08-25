@@ -974,8 +974,11 @@ public:
             if (call_id == p->outbound_id && !p->answered) {
                 if (p->no_answer_timer) p->no_answer_timer->cancel();
                 EndPoint inj_out = agent->app_inject_rtp_end_point(p->outbound_id);
+                EndPoint peer_sdp = agent->peer_rtp_end_point(p->inbound_id);
                 if (inj_out.port() != 0)
-                    agent->accept_call(p->inbound_id, inj_out);
+                    agent->set_rtp_relay(p->inbound_id, inj_out);
+                EndPoint sdp = peer_sdp.port() != 0 ? peer_sdp : inj_out;
+                agent->accept_call(p->inbound_id, sdp);
                 p->answered = true;
                 std::cout << "\n[B2BUA] answered; cross-connected RTP "
                           << p->inbound_id << " <-> " << p->outbound_id
@@ -1489,6 +1492,7 @@ int main(int argc, char *argv[]) {
                              media_ip,
                              app.cfg.providers.empty() ? ""
                                  : app.cfg.providers[0].pivot_number);
+    local_ip = app.cfg.local_sip_ip;
     g_callback.agent = app.agent;
     app.agent->set_register_handler(&on_register);
     app.agent->set_register_outcome_handler(&on_register_outcome);

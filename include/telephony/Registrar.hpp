@@ -213,12 +213,30 @@ public:
         std::string aor    = user + "@" + domain;
 
         std::map<std::string, Account>::iterator ai = accounts_.find(aor);
+        // Phones often put the gateway IP in the To-URI (sip:1001@192.168.x.x)
+        // while the account is stored as 1001@sip_domain. Accept a unique
+        // username match and persist the binding under the canonical AoR so
+        // later INVITEs still find the contact.
+        if (ai == accounts_.end() && !user.empty()) {
+            std::map<std::string, Account>::iterator found = accounts_.end();
+            for (std::map<std::string, Account>::iterator it = accounts_.begin();
+                 it != accounts_.end(); ++it) {
+                if (it->second.username != user) continue;
+                if (found != accounts_.end()) {
+                    found = accounts_.end();
+                    break;
+                }
+                found = it;
+            }
+            ai = found;
+        }
         if (ai == accounts_.end()) {
             r.code = 403;
             r.response = build_response(req, 403, "Forbidden", "", 0);
             return r;
         }
         Account &acct = ai->second;
+        aor = acct.username + "@" + acct.domain;
 
         if ((transport == "WS" || transport == "WSS") && !acct.webrtc_allowed) {
             r.code = 403;
