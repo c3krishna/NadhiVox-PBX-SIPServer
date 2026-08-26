@@ -1,6 +1,5 @@
 # SIPGW — Multi-peer SIP B2BUA (Provider ↔ Applications / SBCs)
 
-**No MySQL. No Asterisk/Kamailio. No UNS UDP.**  
 One process, **one thread**, many concurrent calls.
 
 ## Topology
@@ -92,7 +91,3 @@ Legacy single `[application]` section still works (loaded as one peer).
 | `[application.NAME]` or `[sbc.NAME]` | App / virtual SBC / custom SIPGW |
 | `[route.NAME]` | DID/prefix → application or provider |
 | `[account.*]` / `[webrtc]` | Optional registrar + browser |
-
-## Removed
-
-- `uns_udp_ip`, `uns_udp_port`, `control_port` (UNS UDP control plane)
