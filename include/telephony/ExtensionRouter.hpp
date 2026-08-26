@@ -62,6 +62,7 @@ struct RouteResult {
         APPLICATION,    // named [application.*] peer
         PROVIDER,       // named [provider.*] peer
         VOICEMAIL,
+        VM_RETRIEVE,
         VOICEBOT,
         IVR,
         QUEUE
@@ -93,6 +94,12 @@ public:
                       const std::string &from = "") const {
         RouteResult r;
         if (called.empty()) return r;
+
+        if (called == "*97" || called == "5000") {
+            r.kind = RouteResult::VM_RETRIEVE;
+            r.mailbox = from;
+            return r;
+        }
 
         int tenant_id = 0;
         const PbxTenant *tn = store_.find_tenant_by_domain(domain);

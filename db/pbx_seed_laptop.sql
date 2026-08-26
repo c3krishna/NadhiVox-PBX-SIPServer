@@ -15,7 +15,7 @@ INSERT INTO pbx_extension
      enabled, webrtc_allowed, nat_use_source_addr, qualify_seconds,
      no_answer_seconds, call_limit)
 SELECT 1, e.ext, 'worktual.tech', 'Desk ' || e.ext, 'worktual.tech',
-       'secret' || e.ext, TRUE, FALSE, TRUE, 30, 20, 2
+       'secret' || e.ext, TRUE, TRUE, TRUE, 30, 20, 2
 FROM (VALUES
     ('1001'),('1002'),('1003'),('1004'),('1005'),
     ('1006'),('1007'),('1008'),('1009'),('1010'),
@@ -34,6 +34,7 @@ UPDATE pbx_extension SET
     cf_no_answer        = '',
     cf_unreachable      = '',
     call_limit          = 2,
+    webrtc_allowed      = TRUE,
     no_answer_seconds   = 20,
     qualify_seconds     = 30,
     nat_use_source_addr = TRUE
@@ -87,9 +88,11 @@ WHERE NOT EXISTS (
     WHERE tenant_id = 1 AND match_did = '918041999800' AND dow_mask = 65
 );
 
-INSERT INTO pbx_voicemail_box (tenant_id, mailbox, email)
-VALUES (1, '1001', ''), (1, '1002', ''), (1, '1003', '')
+INSERT INTO pbx_voicemail_box (tenant_id, mailbox, email, pin_hash)
+VALUES (1, '1001', '', '1001'), (1, '1002', '', '1002'), (1, '1003', '', '1003')
 ON CONFLICT (tenant_id, mailbox) DO NOTHING;
+
+UPDATE pbx_voicemail_box SET pin_hash = mailbox WHERE pin_hash = '';
 
 INSERT INTO pbx_holiday (tenant_id, holiday_date, name)
 VALUES (1, DATE '2026-01-01', 'New Year')

@@ -47,6 +47,21 @@ def index():
     return FileResponse(os.path.join(STATIC, "index.html"))
 
 
+@app.get("/phone")
+def phone_page():
+    return FileResponse(os.path.join(STATIC, "phone.html"))
+
+
+@app.get("/api/phone-config")
+def phone_config():
+    host = os.environ.get("SIPGW_PUBLIC_HOST", "192.168.13.196")
+    return {
+        "ws_url": os.environ.get("SIPGW_WSS_URL", "wss://%s:8089" % host),
+        "sip_domain": os.environ.get("SIPGW_SIP_DOMAIN", "worktual.tech"),
+        "stun": os.environ.get("SIPGW_STUN", "stun:stun.l.google.com:19302"),
+    }
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True}
@@ -484,7 +499,7 @@ def list_mailboxes(authorization: Optional[str] = Header(None)):
     auth(authorization)
     with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
-            "SELECT box_id, tenant_id, mailbox, email FROM pbx_voicemail_box ORDER BY mailbox"
+            "SELECT box_id, tenant_id, mailbox, email, pin_hash FROM pbx_voicemail_box ORDER BY mailbox"
         )
         return list(cur.fetchall())
 
@@ -492,17 +507,25 @@ def list_mailboxes(authorization: Optional[str] = Header(None)):
 class MailboxIn(BaseModel):
     box_id: int
     email: str = ""
+    pin: str = ""
 
 
 @app.put("/api/mailboxes")
 def put_mailbox(body: MailboxIn, authorization: Optional[str] = Header(None)):
     auth(authorization)
     with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(
-            "UPDATE pbx_voicemail_box SET email=%s WHERE box_id=%s "
-            "RETURNING box_id, mailbox, email",
-            (body.email.strip(), body.box_id),
-        )
+        if body.pin:
+            cur.execute(
+                "UPDATE pbx_voicemail_box SET email=%s, pin_hash=%s WHERE box_id=%s "
+                "RETURNING box_id, mailbox, email, pin_hash",
+                (body.email.strip(), body.pin.strip(), body.box_id),
+            )
+        else:
+            cur.execute(
+                "UPDATE pbx_voicemail_box SET email=%s WHERE box_id=%s "
+                "RETURNING box_id, mailbox, email, pin_hash",
+                (body.email.strip(), body.box_id),
+            )
         row = cur.fetchone()
         if not row:
             raise HTTPException(404, "mailbox not found")

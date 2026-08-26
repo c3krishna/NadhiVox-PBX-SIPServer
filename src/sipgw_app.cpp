@@ -185,11 +185,13 @@ struct B2BPair {
     bool in_queue;
     size_t queue_idx;
     time_t queue_start;
-    int dtmf_feat;           // 0 idle, 1 saw *, 2 xfer dest, 3 conf dest
+    int dtmf_feat;           // 0 idle, 1 saw *, 2 xfer, 3 conf, 4 consult dest
     std::string dtmf_buf;
     bool cdr_open;
-    std::string conf_id;       // third mixed leg (hard cap 3)
-    std::string conf_pending;  // ringing conference invite
+    std::string conf_id;
+    std::string conf_pending;
+    std::string consult_id;
+    std::string consult_from;
 
     B2BPair() : answered(false), hops(0), in_queue(false), queue_idx(0),
                 queue_start(0), dtmf_feat(0), cdr_open(false) {}
@@ -251,9 +253,11 @@ static void b2b_unlink(const std::string &id) {
     if (!p->outbound_id.empty()) app.b2b_by_id.erase(p->outbound_id);
     if (!p->conf_id.empty()) app.b2b_by_id.erase(p->conf_id);
     if (!p->conf_pending.empty()) app.b2b_by_id.erase(p->conf_pending);
+    if (!p->consult_id.empty()) app.b2b_by_id.erase(p->consult_id);
     app.media.stop_conference(p->inbound_id);
     app.b2b_peer.erase(p->inbound_id);
     if (!p->outbound_id.empty()) app.b2b_peer.erase(p->outbound_id);
+    if (!p->consult_id.empty()) app.b2b_peer.erase(p->consult_id);
     delete p;
 }
 
@@ -429,6 +433,10 @@ static bool pbx_queue_ring(B2BPair *p);
 static void pbx_queue_retry(std::string inbound_id);
 static bool pbx_blind_transfer(const std::string &from_leg, const std::string &target);
 static bool pbx_conference_invite(const std::string &from_leg, const std::string &target);
+static bool pbx_attended_start(const std::string &from_leg, const std::string &target);
+static bool pbx_attended_complete(const std::string &from_leg);
+static bool pbx_attended_cancel(const std::string &from_leg);
+static void pbx_send_mwi(const std::string &mailbox);
 static void pbx_cdr_start(B2BPair *p);
 static void pbx_cdr_end(const std::string &call_id, const char *disp);
 static void pbx_webhook_enqueue(const char *ev,
@@ -576,6 +584,14 @@ static bool pbx_dial_target(B2BPair *p, const std::string &target) {
         return app.media.start_voicemail(p->inbound_id,
             rr.extension ? rr.extension->tenant_id : 1,
             rr.mailbox.empty() ? target : rr.mailbox, p->caller, !p->answered);
+    }
+    if (rr.kind == sipgw::RouteResult::VM_RETRIEVE) {
+        std::string mb = rr.mailbox.empty() ? p->caller : rr.mailbox;
+        const sipgw::PbxVmBox *box = app.store.find_vm_box(mb);
+        return app.media.start_vm_retrieve(p->inbound_id, 1, mb,
+            box ? box->pin : "1234",
+            box ? box->paths : std::vector<std::string>(),
+            box ? box->message_ids : std::vector<long>(), !p->answered);
     }
     if (rr.kind == sipgw::RouteResult::VOICEBOT) {
         const sipgw::PbxVoicebot *bot = app.store.find_voicebot_by_name(rr.bot_name);
@@ -786,6 +802,141 @@ static void pbx_restore_hairpin(B2BPair *p) {
     if (inj_in.port() != 0) app.agent->set_rtp_relay(p->outbound_id, inj_in);
 }
 
+static std::string pbx_other_leg(B2BPair *p, const std::string &leg) {
+    if (!p) return "";
+    if (leg == p->inbound_id) return p->outbound_id;
+    if (leg == p->outbound_id) return p->inbound_id;
+    return "";
+}
+
+static bool pbx_attended_start(const std::string &from_leg, const std::string &target) {
+    if (target.empty() || !app.agent || !app.router) return false;
+    std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(from_leg);
+    if (it == app.b2b_by_id.end()) return false;
+    B2BPair *p = it->second;
+    if (!p->answered || p->outbound_id.empty()) return false;
+    if (!p->consult_id.empty() || !p->conf_id.empty() || !p->conf_pending.empty())
+        return false;
+    sipgw::RouteResult rr = app.router->route(target, "");
+    if (rr.kind != sipgw::RouteResult::EXTENSION || rr.targets.empty()) return false;
+    const sipgw::ContactTarget *pick = NULL;
+    for (size_t i = 0; i < rr.targets.size(); ++i)
+        if (!rr.targets[i].is_webrtc()) { pick = &rr.targets[i]; break; }
+    if (!pick) return false;
+    IPAddress peer_ip;
+    if (!resolve_host(pick->host, peer_ip)) return false;
+    std::string held = pbx_other_leg(p, from_leg);
+    if (!held.empty()) {
+        app.agent->set_rtp_relay(held, EndPoint());
+        app.media.start_moh(held, 120, false);
+    }
+    app.agent->set_rtp_relay(from_leg, EndPoint());
+    EndPoint inj = app.agent->app_inject_rtp_end_point(from_leg);
+    std::string oid = dial_sip_peer(peer_ip, pick->port, pick->host,
+                                    pick->user, p->caller, inj);
+    if (oid.empty()) {
+        if (!held.empty()) {
+            app.media.stop_app(held);
+            pbx_restore_hairpin(p);
+        }
+        return false;
+    }
+    p->consult_id = oid;
+    p->consult_from = from_leg;
+    app.b2b_by_id[oid] = p;
+    std::cout << "\n[XFER] attended consult " << from_leg << " -> " << target
+              << " call=" << oid << std::flush;
+    return true;
+}
+
+static bool pbx_attended_complete(const std::string &from_leg) {
+    std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(from_leg);
+    if (it == app.b2b_by_id.end()) return false;
+    B2BPair *p = it->second;
+    if (p->consult_id.empty()) return false;
+    std::string xfer = p->consult_from.empty() ? from_leg : p->consult_from;
+    std::string held = pbx_other_leg(p, xfer);
+    std::string consult = p->consult_id;
+    app.media.stop_app(held);
+    app.media.stop_app(xfer);
+    p->consult_id.clear();
+    p->consult_from.clear();
+    app.b2b_by_id.erase(xfer);
+    app.b2b_peer.erase(xfer);
+    if (!held.empty()) app.b2b_peer.erase(held);
+    app.b2b_peer.erase(consult);
+    p->inbound_id = held.empty() ? p->inbound_id : held;
+    p->outbound_id = consult;
+    app.b2b_by_id[p->inbound_id] = p;
+    app.b2b_by_id[consult] = p;
+    app.b2b_peer[p->inbound_id] = consult;
+    app.b2b_peer[consult] = p->inbound_id;
+    if (app.agent) {
+        EndPoint inj_c = app.agent->app_inject_rtp_end_point(consult);
+        EndPoint inj_h = app.agent->app_inject_rtp_end_point(p->inbound_id);
+        if (inj_c.port() != 0) app.agent->set_rtp_relay(p->inbound_id, inj_c);
+        if (inj_h.port() != 0) app.agent->set_rtp_relay(consult, inj_h);
+        app.agent->end_call(xfer);
+    }
+    std::cout << "\n[XFER] attended complete " << p->inbound_id << " <-> "
+              << consult << std::flush;
+    return true;
+}
+
+static bool pbx_attended_cancel(const std::string &from_leg) {
+    std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(from_leg);
+    if (it == app.b2b_by_id.end()) return false;
+    B2BPair *p = it->second;
+    if (p->consult_id.empty()) return false;
+    std::string consult = p->consult_id;
+    std::string held = pbx_other_leg(p, p->consult_from);
+    p->consult_id.clear();
+    p->consult_from.clear();
+    app.b2b_by_id.erase(consult);
+    if (app.agent) app.agent->end_call(consult);
+    if (!held.empty()) app.media.stop_app(held);
+    pbx_restore_hairpin(p);
+    std::cout << "\n[XFER] attended cancel; restored 2-way" << std::flush;
+    return true;
+}
+
+static void pbx_send_mwi(const std::string &mailbox) {
+    if (mailbox.empty() || !app.agent || !app.router) return;
+    const sipgw::PbxExtension *e = app.store.find_by_extension(mailbox);
+    if (!e) return;
+    const sipgw::PbxVmBox *box = app.store.find_vm_box(mailbox);
+    int neu = box && !box->paths.empty() ? (int)box->paths.size() : 1;
+    std::string host = app.cfg.local_sip_ip;
+    std::string domain = e->sip_domain.empty() ? std::string("worktual.tech") : e->sip_domain;
+    std::vector<sipgw::ContactTarget> t = app.router->contacts_for(*e);
+    for (size_t i = 0; i < t.size(); ++i) {
+        if (t[i].is_webrtc()) continue;
+        IPAddress ip;
+        if (!resolve_host(t[i].host, ip)) continue;
+        std::ostringstream body;
+        body << "Messages-Waiting: yes\r\n"
+             << "Message-Account: sip:" << mailbox << "@" << domain << "\r\n"
+             << "Voice-Message: " << neu << "/0\r\n";
+        std::string b = body.str();
+        std::ostringstream os;
+        os << "NOTIFY " << t[i].uri() << " SIP/2.0\r\n"
+           << "Via: SIP/2.0/UDP " << host << ":" << app.cfg.local_sip_port
+           << ";branch=z9hG4bK" << make_tag() << ";rport\r\n"
+           << "Max-Forwards: 70\r\n"
+           << "From: <sip:" << mailbox << "@" << domain << ">;tag=" << make_tag() << "\r\n"
+           << "To: <" << t[i].uri() << ">\r\n"
+           << "Call-ID: mwi-" << make_tag() << "@" << host << "\r\n"
+           << "CSeq: " << app.options_cseq++ << " NOTIFY\r\n"
+           << "Contact: <sip:sipgw@" << host << ":" << app.cfg.local_sip_port << ">\r\n"
+           << "Event: message-summary\r\n"
+           << "Subscription-State: terminated;reason=noresource\r\n"
+           << "Content-Type: application/simple-message-summary\r\n"
+           << "Content-Length: " << b.size() << "\r\n\r\n" << b;
+        app.agent->send_raw(EndPoint(ip, t[i].port), os.str());
+    }
+    std::cout << "\n[MWI] NOTIFY mailbox=" << mailbox << std::flush;
+}
+
 static bool pbx_conference_invite(const std::string &from_leg, const std::string &target) {
     if (target.empty() || !app.agent || !app.router) return false;
     std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(from_leg);
@@ -862,17 +1013,21 @@ static void pbx_on_feature_dtmf(const std::string &call_id, char digit) {
     if (p->dtmf_feat == 1) {
         if (digit == '2') { p->dtmf_feat = 2; p->dtmf_buf.clear(); return; }
         if (digit == '3') { p->dtmf_feat = 3; p->dtmf_buf.clear(); return; }
+        if (digit == '4') { p->dtmf_feat = 4; p->dtmf_buf.clear(); return; }
+        if (digit == '5') { p->dtmf_feat = 0; pbx_attended_complete(call_id); return; }
+        if (digit == '6') { p->dtmf_feat = 0; pbx_attended_cancel(call_id); return; }
         p->dtmf_feat = 0;
         return;
     }
-    if (p->dtmf_feat == 2 || p->dtmf_feat == 3) {
+    if (p->dtmf_feat == 2 || p->dtmf_feat == 3 || p->dtmf_feat == 4) {
         int kind = p->dtmf_feat;
         if (digit == '#') {
             std::string dest = p->dtmf_buf;
             p->dtmf_feat = 0;
             p->dtmf_buf.clear();
             if (kind == 2) pbx_blind_transfer(call_id, dest);
-            else pbx_conference_invite(call_id, dest);
+            else if (kind == 3) pbx_conference_invite(call_id, dest);
+            else pbx_attended_start(call_id, dest);
             return;
         }
         if (digit >= '0' && digit <= '9') {
@@ -882,7 +1037,8 @@ static void pbx_on_feature_dtmf(const std::string &call_id, char digit) {
                 p->dtmf_feat = 0;
                 p->dtmf_buf.clear();
                 if (kind == 2) pbx_blind_transfer(call_id, dest);
-                else pbx_conference_invite(call_id, dest);
+                else if (kind == 3) pbx_conference_invite(call_id, dest);
+                else pbx_attended_start(call_id, dest);
             }
         }
     }
@@ -1188,6 +1344,27 @@ public:
                     br_str(remote_uri.user));
                 return;
             }
+            else if (rr.kind == sipgw::RouteResult::VM_RETRIEVE) {
+                std::string mb = rr.mailbox.empty() ? br_str(remote_uri.user) : rr.mailbox;
+                if (mb.empty()) {
+                    agent->end_call(call_id);
+                    return;
+                }
+                const sipgw::PbxVmBox *box = app.store.find_vm_box(mb);
+                B2BPair *p = new B2BPair();
+                p->inbound_id = call_id;
+                p->caller = mb;
+                p->original_called = user;
+                p->answered = true;
+                app.b2b_by_id[call_id] = p;
+                std::cout << "\n[VM] retrieve mailbox=" << mb << std::flush;
+                app.media.start_vm_retrieve(call_id, 1, mb,
+                    box ? box->pin : "1234",
+                    box ? box->paths : std::vector<std::string>(),
+                    box ? box->message_ids : std::vector<long>(), true);
+                pbx_cdr_start(p);
+                return;
+            }
             else if (rr.kind == sipgw::RouteResult::IVR) {
                 std::string caller = br_str(remote_uri.user);
                 if (caller.empty()) caller = "anonymous";
@@ -1373,6 +1550,18 @@ public:
         std::map<std::string, B2BPair*>::iterator bit = app.b2b_by_id.find(call_id);
         if (bit != app.b2b_by_id.end()) {
             B2BPair *p = bit->second;
+            if (call_id == p->consult_id) {
+                EndPoint inj_c = agent->app_inject_rtp_end_point(p->consult_id);
+                EndPoint inj_f = agent->app_inject_rtp_end_point(p->consult_from);
+                if (inj_c.port() != 0)
+                    agent->set_rtp_relay(p->consult_from, inj_c);
+                if (inj_f.port() != 0)
+                    agent->set_rtp_relay(p->consult_id, inj_f);
+                std::cout << "\n[XFER] attended consult answered "
+                          << p->consult_from << " <-> " << p->consult_id
+                          << std::flush;
+                return;
+            }
             if (call_id == p->conf_pending) {
                 p->conf_id = call_id;
                 p->conf_pending.clear();
@@ -1422,6 +1611,17 @@ public:
         std::map<std::string, B2BPair*>::iterator qit = app.b2b_by_id.find(call_id);
         if (qit != app.b2b_by_id.end()) {
             B2BPair *qp = qit->second;
+            if (call_id == qp->consult_id) {
+                std::string held = (qp->consult_from == qp->inbound_id)
+                    ? qp->outbound_id : qp->inbound_id;
+                qp->consult_id.clear();
+                qp->consult_from.clear();
+                app.b2b_by_id.erase(call_id);
+                if (!held.empty()) app.media.stop_app(held);
+                pbx_restore_hairpin(qp);
+                std::cout << "\n[XFER] consult ended; 2-way restored" << std::flush;
+                return;
+            }
             if (call_id == qp->conf_pending || call_id == qp->conf_id) {
                 bool was_mixed = !qp->conf_id.empty();
                 qp->conf_pending.clear();
@@ -1966,6 +2166,7 @@ int main(int argc, char *argv[]) {
     app.media.init(app.io, app.agent.get(), app.db,
                    app.cfg.rtp_record_dir, app.cfg.media_dir);
     app.media.set_bot_done_handler(&on_media_app_done);
+    app.media.set_mwi_handler(&pbx_send_mwi);
     if (!app.cfg.providers.empty())
         sipgw::apply_trunk_globals(app.cfg.providers[0], app.cfg.sip_gw_type);
 

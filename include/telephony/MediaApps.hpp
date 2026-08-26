@@ -42,6 +42,7 @@ class MediaApps {
 public:
     typedef boost::function<void(const std::string &call_id, const std::string &action,
                                  const std::string &target)> BotDoneHandler;
+    typedef boost::function<void(const std::string &mailbox)> MwiHandler;
 
     MediaApps() : db_(NULL), agent_(NULL), seq_(1), ts_(0), ssrc_(0x51707701) {}
 
@@ -94,7 +95,9 @@ public:
                 la->second.listen_samples += n;
             }
         }
-        if (la != apps_.end() && la->second.mode == LocalApp::IVR_COLLECT &&
+        if (la != apps_.end() && (la->second.mode == LocalApp::IVR_COLLECT ||
+            la->second.mode == LocalApp::VM_PIN ||
+            la->second.mode == LocalApp::VM_PLAY) &&
             payload && len)
             maybe_dtmf(call_id, la->second, pt, payload, len);
         if (direction == 0 && payload && len)
@@ -143,6 +146,29 @@ public:
         apps_[call_id] = a;
         if (file_ok(apps_[call_id].play_path))
             apps_[call_id].play.open(apps_[call_id].play_path);
+        if (agent_ && answer) agent_->accept_call(call_id, EndPoint());
+        return true;
+    }
+
+    bool start_vm_retrieve(const std::string &call_id, int tenant_id,
+                           const std::string &mailbox, const std::string &pin,
+                           const std::vector<std::string> &paths,
+                           const std::vector<long> &ids, bool answer = true) {
+        LocalApp a;
+        a.mode = LocalApp::VM_PIN;
+        a.tenant_id = tenant_id;
+        a.mailbox = mailbox;
+        a.pin = pin.empty() ? "1234" : pin;
+        a.vm_paths = paths;
+        a.vm_ids = ids;
+        a.vm_idx = 0;
+        a.pin_tries = 0;
+        a.ticks = 0;
+        a.max_ticks = 750;
+        a.dtmf_event = 255;
+        a.dtmf_fired = false;
+        apps_.erase(call_id);
+        apps_[call_id] = a;
         if (agent_ && answer) agent_->accept_call(call_id, EndPoint());
         return true;
     }
@@ -283,6 +309,7 @@ public:
     }
 
     void set_bot_done_handler(const BotDoneHandler &h) { bot_done_ = h; }
+    void set_mwi_handler(const MwiHandler &h) { mwi_ = h; }
 
 private:
     struct Rec {
@@ -294,20 +321,24 @@ private:
         Rec() : tenant_id(0), have_l(false), have_r(false), active(false) {}
     };
     struct LocalApp {
-        enum Mode { NONE, VM_GREET, VM_RECORD, BOT_PROMPT, BOT_LISTEN, BOT_WAIT,
-                    BOT_SPEAK, IVR_COLLECT, MOH };
+        enum Mode { NONE, VM_GREET, VM_RECORD, VM_PIN, VM_PLAY,
+                    BOT_PROMPT, BOT_LISTEN, BOT_WAIT, BOT_SPEAK,
+                    IVR_COLLECT, MOH };
         Mode mode;
         int tenant_id, ticks, max_ticks, listen_samples;
         unsigned dtmf_event;
         bool dtmf_fired, loop_play;
         std::string mailbox, caller, called, bot_name, stt_url, tts_url, path;
-        std::string play_path, reply_path;
+        std::string play_path, reply_path, pin, pin_buf;
+        std::vector<std::string> vm_paths;
+        std::vector<long> vm_ids;
+        int vm_idx, pin_tries;
         WavWriter wav;
         WavPlay play;
         std::vector<int16_t> pcm;
         LocalApp() : mode(NONE), tenant_id(0), ticks(0), max_ticks(0),
                      listen_samples(0), dtmf_event(255), dtmf_fired(false),
-                     loop_play(false) {}
+                     loop_play(false), vm_idx(0), pin_tries(0) {}
     };
     struct ConfLeg {
         std::string call_id;
@@ -385,12 +416,18 @@ private:
         a.ticks++;
         if (a.mode == LocalApp::VM_GREET || a.mode == LocalApp::BOT_PROMPT ||
             a.mode == LocalApp::BOT_SPEAK || a.mode == LocalApp::IVR_COLLECT ||
-            a.mode == LocalApp::MOH) {
+            a.mode == LocalApp::MOH || a.mode == LocalApp::VM_PIN ||
+            a.mode == LocalApp::VM_PLAY) {
             double f = 440.0;
             if (a.mode == LocalApp::IVR_COLLECT) f = 350.0;
             else if (a.mode == LocalApp::MOH) f = 425.0;
             else if (a.mode == LocalApp::BOT_SPEAK) f = 660.0;
-            if (!play_wav_frame(call_id, a))
+            else if (a.mode == LocalApp::VM_PIN) f = 480.0;
+            if (a.mode == LocalApp::VM_PLAY) {
+                if (!play_wav_frame(call_id, a) && a.play.eof() && a.ticks > 5) {
+                    if (!vm_next(call_id, a, false)) return;
+                }
+            } else if (!play_wav_frame(call_id, a))
                 play_tone_frame(call_id, f);
         }
         if (a.mode == LocalApp::VM_GREET &&
@@ -436,6 +473,12 @@ private:
                     (a.play.is_open() && a.play.eof() && a.ticks > 5))) {
             if (agent_) agent_->end_call(call_id);
             apps_.erase(call_id);
+        } else if (a.mode == LocalApp::VM_PIN && a.ticks >= a.max_ticks) {
+            if (agent_) agent_->end_call(call_id);
+            apps_.erase(call_id);
+        } else if (a.mode == LocalApp::VM_PLAY && a.ticks >= a.max_ticks) {
+            vm_next(call_id, a, false);
+            return;
         } else if (a.mode == LocalApp::IVR_COLLECT && a.ticks >= a.max_ticks) {
             std::string cid = call_id;
             apps_.erase(call_id);
@@ -445,6 +488,50 @@ private:
             apps_.erase(call_id);
             if (bot_done_) bot_done_(cid, "queue_overflow", "");
         }
+    }
+
+    void vm_begin_play(LocalApp &a) {
+        a.play.close();
+        a.loop_play = false;
+        while (a.vm_idx < (int)a.vm_paths.size()) {
+            if (file_ok(a.vm_paths[(size_t)a.vm_idx]) &&
+                a.play.open(a.vm_paths[(size_t)a.vm_idx])) {
+                a.mode = LocalApp::VM_PLAY;
+                a.ticks = 0;
+                a.max_ticks = 1500;
+                return;
+            }
+            a.vm_idx++;
+        }
+        a.mode = LocalApp::NONE;
+    }
+
+    bool vm_next(const std::string &call_id, LocalApp &a, bool delete_cur) {
+        if (delete_cur && db_ && a.vm_idx < (int)a.vm_ids.size() &&
+            a.vm_ids[(size_t)a.vm_idx] > 0) {
+            char sql[256];
+            snprintf(sql, sizeof(sql),
+                "UPDATE pbx_voicemail_message SET is_new=FALSE WHERE message_id=%ld;"
+                "DELETE FROM pbx_voicemail_message WHERE message_id=%ld",
+                a.vm_ids[(size_t)a.vm_idx], a.vm_ids[(size_t)a.vm_idx]);
+            db_->exec_async(sql);
+        } else if (db_ && a.vm_idx < (int)a.vm_ids.size() &&
+                   a.vm_ids[(size_t)a.vm_idx] > 0) {
+            char sql[160];
+            snprintf(sql, sizeof(sql),
+                "UPDATE pbx_voicemail_message SET is_new=FALSE WHERE message_id=%ld",
+                a.vm_ids[(size_t)a.vm_idx]);
+            db_->exec_async(sql);
+        }
+        a.vm_idx++;
+        vm_begin_play(a);
+        if (a.mode == LocalApp::NONE) {
+            if (mwi_) mwi_(a.mailbox);
+            if (agent_) agent_->end_call(call_id);
+            apps_.erase(call_id);
+            return false;
+        }
+        return true;
     }
 
     bool play_wav_frame(const std::string &call_id, LocalApp &a) {
@@ -603,9 +690,35 @@ private:
     // RFC 2833 / telephone-event: 4-byte payload, event 0-15, end bit in byte 1.
     void maybe_dtmf(const std::string &call_id, LocalApp &a, uint8_t pt,
                    const uint8_t *payload, size_t len) {
-        (void)a;
         char digit = 0;
         if (!dtmf_digit(call_id, pt, payload, len, digit)) return;
+        if (a.mode == LocalApp::VM_PIN) {
+            if (digit == '*') { a.pin_buf.clear(); return; }
+            if (digit >= '0' && digit <= '9') a.pin_buf.push_back(digit);
+            size_t need = a.pin.empty() ? 4 : a.pin.size();
+            if (digit == '#' || a.pin_buf.size() >= need) {
+                if (a.pin_buf == a.pin) {
+                    vm_begin_play(a);
+                    if (a.mode == LocalApp::NONE) {
+                        if (agent_) agent_->end_call(call_id);
+                        apps_.erase(call_id);
+                    }
+                } else {
+                    a.pin_tries++;
+                    a.pin_buf.clear();
+                    if (a.pin_tries >= 3) {
+                        if (agent_) agent_->end_call(call_id);
+                        apps_.erase(call_id);
+                    }
+                }
+            }
+            return;
+        }
+        if (a.mode == LocalApp::VM_PLAY) {
+            if (digit == '*') vm_next(call_id, a, true);
+            else if (digit == '#') vm_next(call_id, a, false);
+            return;
+        }
         std::string cid = call_id;
         std::string d(1, digit);
         apps_.erase(call_id);
@@ -635,7 +748,7 @@ private:
                 caller.c_str(), path.c_str(), a.wav.duration_sec(),
                 mailbox.c_str(), a.tenant_id);
             db_->exec_async(sql);
-            // MWI NOTIFY is sent by the caller (sipgw_app) after this insert.
+            if (mwi_) mwi_(a.mailbox);
             (void)from_end;
         }
     }
@@ -652,6 +765,7 @@ private:
     std::map<std::string, uint32_t> conf_index_;
     telephony::G722Codec g722_;
     BotDoneHandler bot_done_;
+    MwiHandler mwi_;
     uint16_t seq_;
     uint32_t ts_, ssrc_;
 };

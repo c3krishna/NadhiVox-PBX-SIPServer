@@ -178,6 +178,12 @@ inline bool PbxIvrMenu::is_open_now() const {
     return pbx_time_window_hit(dow_mask ? dow_mask : 127, start_minute, end_minute);
 }
 
+struct PbxVmBox {
+    std::string mailbox, pin;
+    std::vector<std::string> paths;
+    std::vector<long> message_ids;
+};
+
 struct PbxGwSettings {
     bool sip_log, sip_debug;
     std::string rtp_record_dir, media_dir, admin_token;
@@ -228,6 +234,8 @@ public:
         if (hol.ok()) load_holidays(hol);
         PgResult q = db.exec_sync(queue_sql());
         if (q.ok()) load_queues(q);
+        PgResult vm = db.exec_sync(vm_box_sql());
+        if (vm.ok()) load_vm_boxes(vm);
         loaded_ = true;
         return true;
     }
@@ -310,6 +318,10 @@ public:
     const PbxQueue *find_queue(const std::string &name) const {
         std::map<std::string, PbxQueue>::const_iterator i = queues_.find(name);
         return i == queues_.end() ? NULL : &i->second;
+    }
+    const PbxVmBox *find_vm_box(const std::string &mailbox) const {
+        std::map<std::string, PbxVmBox>::const_iterator i = vm_boxes_.find(mailbox);
+        return i == vm_boxes_.end() ? NULL : &i->second;
     }
     const PbxGwSettings &settings() const { return settings_; }
     const std::vector<PbxVoicebot> &voicebots() const { return bots_; }
@@ -409,6 +421,15 @@ private:
                "FROM pbx_queue q "
                "LEFT JOIN pbx_queue_member m ON m.queue_id = q.queue_id "
                "WHERE q.enabled = TRUE";
+    }
+    static const char *vm_box_sql() {
+        return "SELECT b.mailbox, COALESCE(b.pin_hash,'') AS pin, "
+               "COALESCE(m.audio_path,'') AS audio_path, "
+               "COALESCE(m.message_id,0) AS message_id "
+               "FROM pbx_voicemail_box b "
+               "LEFT JOIN pbx_voicemail_message m ON m.box_id = b.box_id "
+               "AND m.is_new = TRUE "
+               "ORDER BY b.mailbox, m.created_at DESC NULLS LAST";
     }
 
     static std::string tenant_key(int tid, const std::string &ext) {
@@ -530,11 +551,18 @@ private:
     void on_holidays(PgDatabase &db, const PgResult &r) {
         if (r.ok()) load_holidays(r);
         db.exec_async(queue_sql(),
-                      boost::bind(&PbxStore::on_queues, this, _1));
+                      boost::bind(&PbxStore::on_queues, this,
+                                  boost::ref(db), _1));
     }
 
-    void on_queues(const PgResult &r) {
+    void on_queues(PgDatabase &db, const PgResult &r) {
         if (r.ok()) load_queues(r);
+        db.exec_async(vm_box_sql(),
+                      boost::bind(&PbxStore::on_vm_boxes, this, _1));
+    }
+
+    void on_vm_boxes(const PgResult &r) {
+        if (r.ok()) load_vm_boxes(r);
     }
 
     void load_tenants(const PgResult &r) {
@@ -696,6 +724,24 @@ private:
         }
     }
 
+    void load_vm_boxes(const PgResult &r) {
+        vm_boxes_.clear();
+        if (!r.ok()) return;
+        for (int i = 0; i < r.rows(); ++i) {
+            std::string mb = r.get(i, "mailbox");
+            if (mb.empty()) continue;
+            PbxVmBox &b = vm_boxes_[mb];
+            b.mailbox = mb;
+            if (b.pin.empty()) b.pin = r.get(i, "pin");
+            std::string path = r.get(i, "audio_path");
+            long mid = r.get_long(i, "message_id");
+            if (!path.empty() && b.paths.size() < 20) {
+                b.paths.push_back(path);
+                b.message_ids.push_back(mid);
+            }
+        }
+    }
+
     std::map<std::string, PbxExtension> by_aor_;
     std::map<std::string, PbxExtension> by_ext_;
     std::map<std::string, PbxExtension> by_ext_tenant_;
@@ -708,6 +754,7 @@ private:
     std::vector<PbxTimeRoute>           time_routes_;
     std::set<std::string>               holidays_;
     std::map<std::string, PbxQueue>     queues_;
+    std::map<std::string, PbxVmBox>     vm_boxes_;
     PbxGwSettings                       settings_;
     PgResult pending_ext_;
     bool loaded_;

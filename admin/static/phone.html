@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>SIPGW softphone</title>
+<script src="https://cdn.jsdelivr.net/npm/jssip@3.10.1/dist/jssip.min.js"></script>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#0f1419;color:#e7ecf3}
+header{background:#1a2332;padding:16px 24px;display:flex;gap:16px;align-items:center}
+h1{font-size:18px;margin:0}
+a{color:#90cdf4}
+main{padding:24px;max-width:520px;margin:auto}
+section{background:#1a2332;border-radius:8px;padding:16px;margin-bottom:16px}
+label{display:block;font-size:12px;color:#9aa7b8;margin-top:8px}
+input,button{padding:8px;border-radius:4px;border:1px solid #334;background:#0f1419;color:#e7ecf3}
+button{background:#2b6cb0;border:0;cursor:pointer;margin-top:12px;margin-right:8px}
+button:hover{background:#3182ce}
+button.hang{background:#c53030}
+#log{font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap;color:#9aa7b8;max-height:220px;overflow:auto}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+.row>*{flex:1;min-width:120px}
+#status{font-size:13px;color:#68d391}
+</style>
+</head>
+<body>
+<header>
+  <h1>SIPGW softphone</h1>
+  <a href="/">Admin</a>
+</header>
+<main>
+<section>
+  <p style="color:#9aa7b8;font-size:13px">Registers over the existing WSS path (<code>[webrtc]</code> in <code>gateway.ini</code>). Set <code>enabled=1</code> and TLS certs, then restart <code>sipgw_app</code>. Extension must have WebRTC allowed. Default PIN retrieve: dial <code>*97</code>.</p>
+  <div class="row">
+    <div><label>Extension</label><input id="user" value="1001"/></div>
+    <div><label>Password</label><input id="pass" type="password" value="secret1001"/></div>
+  </div>
+  <div><label>WSS URL</label><input id="ws" style="width:100%"/></div>
+  <div><label>SIP domain</label><input id="dom"/></div>
+  <button onclick="doRegister()">Register</button>
+  <button class="hang" onclick="doUnregister()">Unregister</button>
+  <div id="status">disconnected</div>
+</section>
+<section>
+  <label>Call</label>
+  <input id="dest" placeholder="1002 or *97" style="width:70%"/>
+  <button onclick="doCall()">Dial</button>
+  <button class="hang" onclick="doHangup()">Hangup</button>
+  <button onclick="doAnswer()">Answer</button>
+  <p id="callst" style="color:#9aa7b8;font-size:13px">idle</p>
+</section>
+<section>
+  <div id="log"></div>
+</section>
+</main>
+<audio id="remoteAudio" autoplay></audio>
+<script>
+let cfg = {ws_url:'', sip_domain:'worktual.tech', stun:'stun:stun.l.google.com:19302'};
+let ua = null, session = null;
+function log(s){
+  const el = document.getElementById('log');
+  el.textContent = new Date().toISOString().slice(11,19) + ' ' + s + '\n' + el.textContent;
+}
+function setStatus(s){ document.getElementById('status').textContent = s; }
+function setCall(s){ document.getElementById('callst').textContent = s; }
+async function loadCfg(){
+  const r = await fetch('/api/phone-config');
+  cfg = await r.json();
+  document.getElementById('ws').value = cfg.ws_url || '';
+  document.getElementById('dom').value = cfg.sip_domain || 'worktual.tech';
+}
+function ice(){
+  const stun = cfg.stun || 'stun:stun.l.google.com:19302';
+  return {mediaConstraints:{audio:true, video:false},
+          pcConfig:{iceServers:[{urls:stun}]}};
+}
+function bindSession(s){
+  session = s;
+  s.on('peerconnection', (e) => {
+    e.peerconnection.addEventListener('track', (ev) => {
+      const a = document.getElementById('remoteAudio');
+      if (ev.streams && ev.streams[0]) a.srcObject = ev.streams[0];
+    });
+  });
+  s.on('accepted', () => setCall('connected'));
+  s.on('confirmed', () => setCall('confirmed'));
+  s.on('ended', () => { setCall('ended'); session = null; });
+  s.on('failed', (e) => { setCall('failed ' + (e.cause||'')); session = null; });
+}
+function doRegister(){
+  const user = document.getElementById('user').value.trim();
+  const pass = document.getElementById('pass').value;
+  const ws = document.getElementById('ws').value.trim();
+  const dom = document.getElementById('dom').value.trim();
+  if (!user || !pass || !ws) { log('need extension, password, WSS URL'); return; }
+  if (ua) { try { ua.stop(); } catch (e) {} }
+  const socket = new JsSIP.WebSocketInterface(ws);
+  ua = new JsSIP.UA({
+    sockets: [socket],
+    uri: 'sip:' + user + '@' + dom,
+    password: pass,
+    display_name: user,
+    register: true,
+    session_timers: false,
+    register_expires: 300
+  });
+  ua.on('connected', () => { setStatus('websocket up'); log('WSS connected'); });
+  ua.on('disconnected', () => { setStatus('disconnected'); log('WSS disconnected'); });
+  ua.on('registered', () => { setStatus('registered ' + user); log('REGISTER ok'); });
+  ua.on('unregistered', () => { setStatus('unregistered'); log('unregistered'); });
+  ua.on('registrationFailed', (e) => { setStatus('register failed'); log('REGISTER fail ' + (e.cause||'')); });
+  ua.on('newRTCSession', (e) => {
+    bindSession(e.session);
+    if (e.originator === 'remote') {
+      setCall('incoming from ' + (e.session.remote_identity && e.session.remote_identity.uri));
+      log('incoming call');
+    }
+  });
+  ua.start();
+  log('connecting ' + ws);
+}
+function doUnregister(){
+  if (ua) ua.stop();
+  ua = null; session = null;
+  setStatus('disconnected');
+}
+function doCall(){
+  if (!ua) { log('register first'); return; }
+  const dest = document.getElementById('dest').value.trim();
+  if (!dest) return;
+  const dom = document.getElementById('dom').value.trim();
+  const s = ua.call('sip:' + dest + '@' + dom, ice());
+  bindSession(s);
+  setCall('calling ' + dest);
+}
+function doHangup(){
+  if (session) session.terminate();
+  session = null;
+  setCall('idle');
+}
+function doAnswer(){
+  if (session && session.direction === 'incoming') {
+    session.answer(ice());
+    setCall('answering');
+  }
+}
+loadCfg().catch((e) => log('config: ' + e));
+</script>
+</body>
+</html>

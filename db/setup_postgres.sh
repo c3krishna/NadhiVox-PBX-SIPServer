@@ -90,6 +90,8 @@ echo "Applying CRM webhook migration..."
 run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_webhooks.sql"
 echo "Applying MiniAI STT/TTS/LLM migration..."
 run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_miniai.sql"
+echo "Applying VM PIN / MWI seed..."
+run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_vm_features.sql"
 echo "Seeding laptop extensions..."
 run_as_superuser_file "$DB_NAME" "$ROOT/db/pbx_seed_laptop.sql"
 
