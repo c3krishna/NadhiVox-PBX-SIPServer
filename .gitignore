@@ -1,0 +1,9 @@
+# Build outputs — rebuild with ./build_app.sh
+sipgw_app
+sipgw_app.new
+obj/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
