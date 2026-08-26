@@ -11,6 +11,7 @@
 #include <ctime>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include <boost/bind.hpp>
 #include <boost/function.hpp>
 #include <nitro/IOService.hpp>
@@ -105,16 +106,22 @@ public:
         if (it == recs_.end()) return;
         it->second.wav.close();
         if (db_ && it->second.active) {
-            char sql[2048];
+            char sql[4096];
             std::string path = db_->quote(it->second.path);
             std::string from = db_->quote(it->second.from);
             std::string to = db_->quote(it->second.to);
             std::string cid = db_->quote(call_id);
             snprintf(sql, sizeof(sql),
                 "INSERT INTO pbx_recording (tenant_id, call_id, caller, callee, audio_path, duration_sec) "
-                "VALUES (%d, %s, %s, %s, %s, %d)",
+                "VALUES (%d, %s, %s, %s, %s, %d);"
+                "INSERT INTO pbx_webhook_event "
+                "(event_type, call_id, caller, callee, disposition, recording_path) "
+                "VALUES ('recording.ready', %s, %s, %s, 'answered', %s);"
+                "UPDATE pbx_cdr SET recording_path = %s WHERE call_id = %s AND recording_path = ''",
                 it->second.tenant_id, cid.c_str(), from.c_str(), to.c_str(),
-                path.c_str(), it->second.wav.duration_sec());
+                path.c_str(), it->second.wav.duration_sec(),
+                cid.c_str(), from.c_str(), to.c_str(), path.c_str(),
+                path.c_str(), cid.c_str());
             db_->exec_async(sql);
         }
         recs_.erase(it);
@@ -129,8 +136,13 @@ public:
         a.mailbox = mailbox;
         a.caller = caller;
         a.ticks = 0;
-        a.max_ticks = 40; // 800 ms greeting
+        a.play_path = media_dir_ + "/vm-greet-" + safe_id(mailbox) + ".wav";
+        a.loop_play = false;
+        a.max_ticks = file_ok(a.play_path) ? 750 : 40;
+        apps_.erase(call_id);
         apps_[call_id] = a;
+        if (file_ok(apps_[call_id].play_path))
+            apps_[call_id].play.open(apps_[call_id].play_path);
         if (agent_ && answer) agent_->accept_call(call_id, EndPoint());
         return true;
     }
@@ -149,15 +161,20 @@ public:
         a.caller = from;
         a.called = to;
         a.ticks = 0;
-        a.max_ticks = 50;
+        a.play_path = media_dir_ + "/bot-greet.wav";
+        a.loop_play = false;
+        a.max_ticks = file_ok(a.play_path) ? 400 : 50;
+        apps_.erase(call_id);
         apps_[call_id] = a;
+        if (file_ok(apps_[call_id].play_path))
+            apps_[call_id].play.open(apps_[call_id].play_path);
         if (agent_ && answer) agent_->accept_call(call_id, EndPoint());
         return true;
     }
 
     bool start_ivr(const std::string &call_id, int tenant_id,
                    const std::string &menu_name, int timeout_seconds,
-                   bool answer = true) {
+                   bool answer = true, const std::string &prompt_path = "") {
         LocalApp a;
         a.mode = LocalApp::IVR_COLLECT;
         a.tenant_id = tenant_id;
@@ -166,7 +183,12 @@ public:
         a.max_ticks = timeout_seconds > 0 ? timeout_seconds * 50 : 500;
         a.dtmf_event = 255;
         a.dtmf_fired = false;
+        a.play_path = prompt_path;
+        a.loop_play = true;
+        apps_.erase(call_id);
         apps_[call_id] = a;
+        if (file_ok(prompt_path))
+            apps_[call_id].play.open(prompt_path);
         if (agent_ && answer) agent_->accept_call(call_id, EndPoint());
         return true;
     }
@@ -272,17 +294,20 @@ private:
         Rec() : tenant_id(0), have_l(false), have_r(false), active(false) {}
     };
     struct LocalApp {
-        enum Mode { NONE, VM_GREET, VM_RECORD, BOT_PROMPT, BOT_LISTEN, BOT_SPEAK,
-                    IVR_COLLECT, MOH };
+        enum Mode { NONE, VM_GREET, VM_RECORD, BOT_PROMPT, BOT_LISTEN, BOT_WAIT,
+                    BOT_SPEAK, IVR_COLLECT, MOH };
         Mode mode;
         int tenant_id, ticks, max_ticks, listen_samples;
         unsigned dtmf_event;
-        bool dtmf_fired;
+        bool dtmf_fired, loop_play;
         std::string mailbox, caller, called, bot_name, stt_url, tts_url, path;
+        std::string play_path, reply_path;
         WavWriter wav;
+        WavPlay play;
         std::vector<int16_t> pcm;
         LocalApp() : mode(NONE), tenant_id(0), ticks(0), max_ticks(0),
-                     listen_samples(0), dtmf_event(255), dtmf_fired(false) {}
+                     listen_samples(0), dtmf_event(255), dtmf_fired(false),
+                     loop_play(false) {}
     };
     struct ConfLeg {
         std::string call_id;
@@ -299,8 +324,30 @@ private:
         ConfRoom() : id(0) {}
     };
 
+    static bool file_ok(const std::string &p) {
+        if (p.empty()) return false;
+        struct stat st;
+        return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 44;
+    }
+
+    static std::string safe_id(const std::string &s) {
+        std::string o;
+        for (size_t i = 0; i < s.size() && o.size() < 120; ++i) {
+            char c = s[i];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '-')
+                o.push_back(c);
+            else
+                o.push_back('_');
+        }
+        return o.empty() ? std::string("x") : o;
+    }
+
     static void mkdir_p(const std::string &d) {
         if (d.empty()) return;
+        size_t slash = d.find_last_of('/');
+        if (slash != std::string::npos && slash > 0)
+            mkdir(d.substr(0, slash).c_str(), 0755);
         mkdir(d.c_str(), 0755);
     }
 
@@ -343,35 +390,50 @@ private:
             if (a.mode == LocalApp::IVR_COLLECT) f = 350.0;
             else if (a.mode == LocalApp::MOH) f = 425.0;
             else if (a.mode == LocalApp::BOT_SPEAK) f = 660.0;
-            play_tone_frame(call_id, f);
+            if (!play_wav_frame(call_id, a))
+                play_tone_frame(call_id, f);
         }
-        if (a.mode == LocalApp::VM_GREET && a.ticks >= a.max_ticks) {
+        if (a.mode == LocalApp::VM_GREET &&
+            (a.ticks >= a.max_ticks ||
+             (a.play.is_open() && a.play.eof() && a.ticks > 5))) {
             a.mode = LocalApp::VM_RECORD;
             a.ticks = 0;
             a.max_ticks = 1500; // 30s
+            a.play.close();
             a.path = media_dir_ + "/vm-" + a.mailbox + "-" + call_id + ".wav";
             a.wav.open(a.path, 8000, 1);
         } else if (a.mode == LocalApp::VM_RECORD && a.ticks >= a.max_ticks) {
             finish_vm_if_needed(call_id, false);
             if (agent_) agent_->end_call(call_id);
             apps_.erase(call_id);
-        } else if (a.mode == LocalApp::BOT_PROMPT && a.ticks >= a.max_ticks) {
+        } else if (a.mode == LocalApp::BOT_PROMPT &&
+                   (a.ticks >= a.max_ticks ||
+                    (a.play.is_open() && a.play.eof() && a.ticks > 5))) {
             a.mode = LocalApp::BOT_LISTEN;
             a.ticks = 0;
             a.max_ticks = 250; // 5s listen
             a.pcm.clear();
+            a.play.close();
         } else if (a.mode == LocalApp::BOT_LISTEN && a.ticks >= a.max_ticks) {
-            std::string action = "hangup", target;
-            if (!a.stt_url.empty()) {
-                // Pluggable STT: POST raw s16le to the configured URL. A missing
-                // endpoint is not fatal -- we hang up after the prompt.
-                (void)a.stt_url;
-            }
-            if (bot_done_) bot_done_(call_id, action, target);
-            a.mode = LocalApp::BOT_SPEAK;
+            queue_bot_turn(call_id, a);
+            a.mode = LocalApp::BOT_WAIT;
             a.ticks = 0;
-            a.max_ticks = 40;
-        } else if (a.mode == LocalApp::BOT_SPEAK && a.ticks >= a.max_ticks) {
+            a.max_ticks = 500; // 10s for worker STT/LLM/TTS
+        } else if (a.mode == LocalApp::BOT_WAIT) {
+            if (file_ok(a.reply_path)) {
+                a.play.close();
+                a.play.open(a.reply_path);
+                a.mode = LocalApp::BOT_SPEAK;
+                a.ticks = 0;
+                a.max_ticks = 750;
+                a.loop_play = false;
+            } else if (a.ticks >= a.max_ticks) {
+                if (agent_) agent_->end_call(call_id);
+                apps_.erase(call_id);
+            }
+        } else if (a.mode == LocalApp::BOT_SPEAK &&
+                   (a.ticks >= a.max_ticks ||
+                    (a.play.is_open() && a.play.eof() && a.ticks > 5))) {
             if (agent_) agent_->end_call(call_id);
             apps_.erase(call_id);
         } else if (a.mode == LocalApp::IVR_COLLECT && a.ticks >= a.max_ticks) {
@@ -385,6 +447,62 @@ private:
         }
     }
 
+    bool play_wav_frame(const std::string &call_id, LocalApp &a) {
+        if (!a.play.is_open()) return false;
+        int16_t pcm[160];
+        int n = a.play.read_mono_s16(pcm, 160);
+        if (n <= 0) {
+            if (a.loop_play && !a.play_path.empty()) {
+                a.play.rewind_data();
+                n = a.play.read_mono_s16(pcm, 160);
+            }
+            if (n <= 0) return false;
+        }
+        for (int i = n; i < 160; ++i) pcm[i] = 0;
+        inject_alaw_pcm(call_id, pcm, 160);
+        return true;
+    }
+
+    void queue_bot_turn(const std::string &call_id, LocalApp &a) {
+        std::string sid = safe_id(call_id);
+        a.path = media_dir_ + "/bot-" + sid + "-in.wav";
+        a.reply_path = media_dir_ + "/bot-" + sid + "-out.wav";
+        unlink(a.reply_path.c_str());
+        WavWriter w;
+        if (w.open(a.path, 8000, 1) && !a.pcm.empty())
+            w.write_mono_s16(&a.pcm[0], (int)a.pcm.size());
+        w.close();
+        if (!db_) return;
+        std::string cid = db_->quote(call_id);
+        std::string in = db_->quote(a.path);
+        std::string out = db_->quote(a.reply_path);
+        char sql[2048];
+        snprintf(sql, sizeof(sql),
+            "INSERT INTO pbx_bot_turn (call_id, audio_path, reply_path, status) "
+            "VALUES (%s, %s, %s, 'queued')",
+            cid.c_str(), in.c_str(), out.c_str());
+        db_->exec_async(sql);
+    }
+
+    void inject_alaw_pcm(const std::string &call_id, const int16_t *pcm, int n) {
+        if (!agent_ || !pcm || n <= 0) return;
+        if (n > 160) n = 160;
+        uint8_t payload[160];
+        for (int i = 0; i < n; ++i)
+            payload[i] = telephony::G711Codec::linear_to_alaw(pcm[i]);
+        SharedBuffer::Pointer buf = new SharedBuffer(12 + (size_t)n);
+        uint8_t *p = buf->bytes().begin();
+        p[0] = 0x80; p[1] = 8;
+        uint16_t seq = htons_u16(seq_++);
+        memcpy(p + 2, &seq, 2);
+        uint32_t ts = hton_u32(ts_); ts_ += (uint32_t)n;
+        memcpy(p + 4, &ts, 4);
+        uint32_t ssrc = hton_u32(ssrc_);
+        memcpy(p + 8, &ssrc, 4);
+        memcpy(p + 12, payload, (size_t)n);
+        agent_->inject_peer_rtp(call_id, buf, 12 + (size_t)n);
+    }
+
     void play_tone_frame(const std::string &call_id, double freq) {
         if (!agent_) return;
         const int n = 160;
@@ -395,20 +513,7 @@ private:
             pcm[i] = (int16_t)(8000.0 * sin(2.0 * 3.14159265 * freq * t));
         }
         tone_i += n;
-        uint8_t payload[160];
-        for (int i = 0; i < n; ++i)
-            payload[i] = telephony::G711Codec::linear_to_alaw(pcm[i]);
-        SharedBuffer::Pointer buf = new SharedBuffer(172);
-        uint8_t *p = buf->bytes().begin();
-        p[0] = 0x80; p[1] = 8;
-        uint16_t seq = htons_u16(seq_++);
-        memcpy(p + 2, &seq, 2);
-        uint32_t ts = hton_u32(ts_); ts_ += 160;
-        memcpy(p + 4, &ts, 4);
-        uint32_t ssrc = hton_u32(ssrc_);
-        memcpy(p + 8, &ssrc, 4);
-        memcpy(p + 12, payload, 160);
-        agent_->inject_peer_rtp(call_id, buf, 172);
+        inject_alaw_pcm(call_id, pcm, n);
     }
 
     void conf_capture(const std::string &call_id, uint8_t pt,

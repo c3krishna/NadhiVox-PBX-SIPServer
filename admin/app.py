@@ -254,6 +254,11 @@ class SettingsIn(BaseModel):
     smtp_tls: Optional[bool] = None
     stt_url: Optional[str] = None
     llm_url: Optional[str] = None
+    tts_url: Optional[str] = None
+    tts_voice: Optional[str] = None
+    llm_model: Optional[str] = None
+    webhook_url: Optional[str] = None
+    webhook_secret: Optional[str] = None
 
 
 @app.get("/api/settings")
@@ -263,7 +268,9 @@ def get_settings(authorization: Optional[str] = Header(None)):
         try:
             cur.execute(
                 "SELECT sip_log_enabled, sip_debug, rtp_record_dir, media_dir, "
-                "smtp_host, smtp_port, smtp_user, smtp_from, smtp_tls, stt_url, llm_url "
+                "smtp_host, smtp_port, smtp_user, smtp_from, smtp_tls, stt_url, llm_url, "
+                "tts_url, tts_voice, llm_model, "
+                "webhook_url, (webhook_secret <> '') AS webhook_secret_set "
                 "FROM pbx_gateway_settings WHERE settings_id=1"
             )
         except Exception:
@@ -300,6 +307,16 @@ def put_settings(body: SettingsIn, authorization: Optional[str] = Header(None)):
             cur.execute("UPDATE pbx_gateway_settings SET stt_url=%s WHERE settings_id=1", (body.stt_url,))
         if body.llm_url is not None:
             cur.execute("UPDATE pbx_gateway_settings SET llm_url=%s WHERE settings_id=1", (body.llm_url,))
+        if body.tts_url is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET tts_url=%s WHERE settings_id=1", (body.tts_url,))
+        if body.tts_voice is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET tts_voice=%s WHERE settings_id=1", (body.tts_voice,))
+        if body.llm_model is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET llm_model=%s WHERE settings_id=1", (body.llm_model,))
+        if body.webhook_url is not None:
+            cur.execute("UPDATE pbx_gateway_settings SET webhook_url=%s WHERE settings_id=1", (body.webhook_url,))
+        if body.webhook_secret:
+            cur.execute("UPDATE pbx_gateway_settings SET webhook_secret=%s WHERE settings_id=1", (body.webhook_secret,))
         c.commit()
     return {"ok": True}
 
@@ -352,6 +369,7 @@ class IvrIn(BaseModel):
     timeout_seconds: int = 12
     timeout_dest_type: str = "voicemail"
     timeout_dest: str = ""
+    prompt_text: str = ""
     options: List[IvrOptionIn] = Field(default_factory=list)
 
 
@@ -360,6 +378,8 @@ def list_ivr(tenant_id: Optional[int] = None, authorization: Optional[str] = Hea
     auth(authorization)
     q = """SELECT m.menu_id, m.tenant_id, m.name, m.timeout_seconds,
                   m.timeout_dest_type, m.timeout_dest, m.enabled,
+                  COALESCE(m.prompt_text,'') AS prompt_text,
+                  COALESCE(m.prompt_path,'') AS prompt_path,
                   o.digit, o.dest_type, o.destination
            FROM pbx_ivr_menu m
            LEFT JOIN pbx_ivr_option o ON o.menu_id = m.menu_id"""
@@ -379,10 +399,10 @@ def create_ivr(body: IvrIn, authorization: Optional[str] = Header(None)):
     with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
             """INSERT INTO pbx_ivr_menu
-               (tenant_id, name, timeout_seconds, timeout_dest_type, timeout_dest)
-               VALUES (%s,%s,%s,%s,%s) RETURNING *""",
+               (tenant_id, name, timeout_seconds, timeout_dest_type, timeout_dest, prompt_text)
+               VALUES (%s,%s,%s,%s,%s,%s) RETURNING *""",
             (body.tenant_id, body.name, body.timeout_seconds,
-             body.timeout_dest_type, body.timeout_dest),
+             body.timeout_dest_type, body.timeout_dest, body.prompt_text or ""),
         )
         menu = cur.fetchone()
         for opt in body.options:
@@ -500,6 +520,20 @@ def list_voicemail(limit: int = 30, authorization: Optional[str] = Header(None))
                FROM pbx_voicemail_message m
                JOIN pbx_voicemail_box b ON b.box_id = m.box_id
                ORDER BY m.created_at DESC LIMIT %s""",
+            (min(max(limit, 1), 200),),
+        )
+        return list(cur.fetchall())
+
+
+@app.get("/api/webhooks")
+def list_webhooks(limit: int = 40, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """SELECT event_id, event_type, call_id, caller, callee, disposition,
+                      recording_path, delivered, attempts, last_error, created_at, delivered_at
+               FROM pbx_webhook_event
+               ORDER BY event_id DESC LIMIT %s""",
             (min(max(limit, 1), 200),),
         )
         return list(cur.fetchall())

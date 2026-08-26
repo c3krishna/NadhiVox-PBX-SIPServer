@@ -122,6 +122,7 @@ struct PbxIvrMenu {
     std::string timeout_dest_type, timeout_dest;
     int         dow_mask, start_minute, end_minute;
     std::string closed_dest_type, closed_dest;
+    std::string prompt_text, prompt_path;
     std::vector<PbxIvrOption> options;
 
     PbxIvrMenu()
@@ -384,6 +385,8 @@ private:
         return "SELECT m.menu_id, m.tenant_id, m.name, m.timeout_seconds, "
                "m.timeout_dest_type, m.timeout_dest, m.dow_mask, "
                "m.start_minute, m.end_minute, m.closed_dest_type, m.closed_dest, "
+               "COALESCE(m.prompt_text,'') AS prompt_text, "
+               "COALESCE(m.prompt_path,'') AS prompt_path, "
                "COALESCE(o.digit,'') AS digit, "
                "COALESCE(o.dest_type,'') AS opt_dest_type, "
                "COALESCE(o.destination,'') AS opt_dest "
@@ -628,6 +631,8 @@ private:
                 m.end_minute = (int)r.get_long(i, "end_minute");
                 m.closed_dest_type = r.get(i, "closed_dest_type");
                 m.closed_dest = r.get(i, "closed_dest");
+                m.prompt_text = r.get(i, "prompt_text");
+                m.prompt_path = r.get(i, "prompt_path");
             }
             std::string digit = r.get(i, "digit");
             if (digit.empty()) continue;

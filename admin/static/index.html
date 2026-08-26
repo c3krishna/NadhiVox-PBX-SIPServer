@@ -34,6 +34,7 @@ nav a{color:#90cdf4;margin-right:12px}
     <a href="#vm">Voicemail</a>
     <a href="#live">Live</a>
     <a href="#cdr">CDR</a>
+    <a href="#crm">CRM</a>
     <a href="#settings">SIP log</a>
   </nav>
   <div id="tokenbar">Token <input id="tok" type="password" value="changeme" style="width:140px"/></div>
@@ -115,7 +116,7 @@ nav a{color:#90cdf4;margin-right:12px}
 </section>
 <section id="ivr">
   <h2>Auto-attendant (IVR)</h2>
-  <p style="color:#9aa7b8;font-size:13px">Seeded menu <code>main</code>: press 1 → 1001, 2 → 1002, 3 → voicemail 1003. Dial 0 internally or DID 918041999800.</p>
+  <p style="color:#9aa7b8;font-size:13px">Seeded menu <code>main</code>: press 1 → 1001, 2 → 1002, 3 → voicemail 1003. Dial 0 internally or DID 918041999800. <code>prompt_text</code> is rendered to WAV by <code>python3 workers/miniai_worker.py</code>.</p>
   <div id="i_list"></div>
 </section>
 <section id="vm">
@@ -142,19 +143,30 @@ nav a{color:#90cdf4;margin-right:12px}
   <h2>Recordings</h2>
   <div id="rec_list"></div>
 </section>
+<section id="crm">
+  <h2>CRM webhooks</h2>
+  <p style="color:#9aa7b8;font-size:13px">sipgw queues <code>call.start</code>, <code>call.end</code>, and <code>recording.ready</code>. Worker: <code>python3 workers/crm_webhook.py</code> POSTs JSON with optional HMAC <code>X-SIPGW-Signature</code>.</p>
+  <div id="wh_list"></div>
+</section>
 <section id="settings">
   <h2>Gateway SIP log / debug</h2>
   <label><input type="checkbox" id="s_log" checked/> SIP log</label>
   <label><input type="checkbox" id="s_dbg"/> SIP debug</label>
-  <h2>VM email / AI (worker)</h2>
+  <h2>VM email / MiniAI (workers)</h2>
+  <p style="color:#9aa7b8;font-size:13px">STT is WebSocket PCM16 8 kHz. TTS is HTTP <code>/synthesize</code> (audio/L16 8 kHz). LLM is Ollama <code>/api/generate</code>. Run <code>python3 workers/miniai_worker.py</code> and <code>python3 workers/vm_notify.py</code> beside sipgw_app — never on the SIP thread.</p>
   <div class="row">
     <div><label>SMTP host</label><input id="s_smtp"/></div>
     <div><label>SMTP port</label><input id="s_port" type="number" value="587"/></div>
     <div><label>SMTP user</label><input id="s_user"/></div>
     <div><label>SMTP pass</label><input id="s_pass" type="password"/></div>
     <div><label>From</label><input id="s_from"/></div>
-    <div><label>STT URL</label><input id="s_stt"/></div>
-    <div><label>LLM URL</label><input id="s_llm"/></div>
+    <div><label>STT URL</label><input id="s_stt" placeholder="ws://miniai.worktual.tech:5400"/></div>
+    <div><label>TTS URL</label><input id="s_tts" placeholder="http://miniai.worktual.tech:5410"/></div>
+    <div><label>TTS voice</label><input id="s_voice" placeholder="af_heart"/></div>
+    <div><label>LLM URL</label><input id="s_llm" placeholder="http://miniai.worktual.tech:11434"/></div>
+    <div><label>LLM model</label><input id="s_model" placeholder="qwen2.5:7b-instruct-q4_K_M"/></div>
+    <div><label>Webhook URL</label><input id="s_hook" placeholder="https://crm.example/hooks/sipgw"/></div>
+    <div><label>Webhook secret</label><input id="s_hsec" type="password"/></div>
   </div>
   <button onclick="saveSettings()">Save settings</button>
 </section>
@@ -187,6 +199,7 @@ async function refresh(){
     table(document.getElementById('q_list'), await api('/api/queues'));
     table(document.getElementById('cdr_list'), await api('/api/cdr'));
     table(document.getElementById('rec_list'), await api('/api/recordings'));
+    table(document.getElementById('wh_list'), await api('/api/webhooks'));
     const s = await api('/api/settings');
     document.getElementById('s_log').checked = !!s.sip_log_enabled;
     document.getElementById('s_dbg').checked = !!s.sip_debug;
@@ -195,7 +208,11 @@ async function refresh(){
     if (s.smtp_user != null) document.getElementById('s_user').value = s.smtp_user;
     if (s.smtp_from != null) document.getElementById('s_from').value = s.smtp_from;
     if (s.stt_url != null) document.getElementById('s_stt').value = s.stt_url;
+    if (s.tts_url != null) document.getElementById('s_tts').value = s.tts_url;
+    if (s.tts_voice != null) document.getElementById('s_voice').value = s.tts_voice;
     if (s.llm_url != null) document.getElementById('s_llm').value = s.llm_url;
+    if (s.llm_model != null) document.getElementById('s_model').value = s.llm_model;
+    if (s.webhook_url != null) document.getElementById('s_hook').value = s.webhook_url;
   }catch(e){ console.warn(e); }
 }
 async function createTenant(){
@@ -238,7 +255,9 @@ async function saveSettings(){
     sip_log_enabled:s_log.checked, sip_debug:s_dbg.checked,
     smtp_host:s_smtp.value, smtp_port:+s_port.value || 587,
     smtp_user:s_user.value, smtp_pass:s_pass.value, smtp_from:s_from.value,
-    stt_url:s_stt.value, llm_url:s_llm.value})});
+    stt_url:s_stt.value, tts_url:s_tts.value, tts_voice:s_voice.value,
+    llm_url:s_llm.value, llm_model:s_model.value,
+    webhook_url:s_hook.value, webhook_secret:s_hsec.value})});
 }
 refresh();
 </script>

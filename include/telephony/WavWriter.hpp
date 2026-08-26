@@ -93,6 +93,86 @@ private:
     std::string path_;
 };
 
+class WavPlay {
+public:
+    WavPlay() : fp_(NULL), chans_(1), remain_(0) {}
+    ~WavPlay() { close(); }
+    WavPlay(const WavPlay &) : fp_(NULL), chans_(1), remain_(0) {}
+    WavPlay &operator=(const WavPlay &) {
+        close();
+        return *this;
+    }
+
+    bool open(const std::string &path) {
+        close();
+        path_ = path;
+        fp_ = fopen(path.c_str(), "rb");
+        if (!fp_) return false;
+        uint8_t riff[12];
+        if (fread(riff, 1, 12, fp_) != 12 || memcmp(riff, "RIFF", 4) != 0) {
+            close(); return false;
+        }
+        chans_ = 1;
+        remain_ = 0;
+        for (;;) {
+            uint8_t ch[8];
+            if (fread(ch, 1, 8, fp_) != 8) { close(); return false; }
+            uint32_t sz = (uint32_t)ch[4] | ((uint32_t)ch[5] << 8) |
+                          ((uint32_t)ch[6] << 16) | ((uint32_t)ch[7] << 24);
+            if (memcmp(ch, "fmt ", 4) == 0) {
+                uint8_t fmt[16];
+                size_t n = sz < 16 ? sz : 16;
+                if (fread(fmt, 1, n, fp_) != n) { close(); return false; }
+                if (sz > n) fseek(fp_, (long)(sz - n), SEEK_CUR);
+                chans_ = (int)(fmt[2] | (fmt[3] << 8));
+                if (chans_ < 1) chans_ = 1;
+            } else if (memcmp(ch, "data", 4) == 0) {
+                remain_ = sz;
+                return true;
+            } else {
+                fseek(fp_, (long)sz, SEEK_CUR);
+            }
+        }
+    }
+
+    int read_mono_s16(int16_t *out, int n) {
+        if (!fp_ || n <= 0 || remain_ == 0) return 0;
+        int got = 0;
+        while (got < n && remain_ >= 2) {
+            int16_t s = 0;
+            if (fread(&s, 2, 1, fp_) != 1) break;
+            remain_ -= 2;
+            if (chans_ > 1) {
+                int16_t r = 0;
+                if (remain_ >= 2 && fread(&r, 2, 1, fp_) == 1) remain_ -= 2;
+                s = (int16_t)(((int)s + (int)r) / 2);
+            }
+            out[got++] = s;
+        }
+        return got;
+    }
+
+    void rewind_data() {
+        if (path_.empty()) { close(); return; }
+        std::string p = path_;
+        open(p);
+    }
+
+    void close() {
+        if (fp_) { fclose(fp_); fp_ = NULL; }
+        remain_ = 0;
+    }
+
+    bool eof() const { return !fp_ || remain_ < 2; }
+    bool is_open() const { return fp_ != NULL; }
+
+private:
+    FILE *fp_;
+    int chans_;
+    uint32_t remain_;
+    std::string path_;
+};
+
 } // namespace sipgw
 
 #endif

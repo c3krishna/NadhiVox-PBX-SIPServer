@@ -23,6 +23,12 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import miniai_client
+except ImportError:
+    miniai_client = None
+
 try:
     import psycopg2
     import psycopg2.extras
@@ -49,7 +55,7 @@ def env_or(row, key, env_name, default=""):
 def load_settings(cur):
     cur.execute(
         "SELECT smtp_host, smtp_port, smtp_user, smtp_pass, smtp_from, smtp_tls, "
-        "stt_url, llm_url FROM pbx_gateway_settings WHERE settings_id = 1"
+        "stt_url, llm_url, llm_model FROM pbx_gateway_settings WHERE settings_id = 1"
     )
     row = cur.fetchone() or {}
     return {
@@ -61,6 +67,7 @@ def load_settings(cur):
         "smtp_tls": env_or(row, "smtp_tls", "SMTP_TLS", "1") not in ("0", "false", "False"),
         "stt_url": env_or(row, "stt_url", "STT_URL"),
         "llm_url": env_or(row, "llm_url", "LLM_URL"),
+        "llm_model": env_or(row, "llm_model", "LLM_MODEL", "qwen2.5:7b-instruct-q4_K_M"),
     }
 
 
@@ -74,6 +81,12 @@ def http_post(url, body, content_type, timeout=20):
 def transcribe(stt_url, wav_path):
     if not stt_url or not wav_path or not os.path.isfile(wav_path):
         return ""
+    if stt_url.startswith("ws://") and miniai_client:
+        try:
+            return miniai_client.stt_transcribe_wav(stt_url, wav_path)
+        except Exception as e:
+            print("stt ws failed:", e, flush=True)
+            return ""
     with open(wav_path, "rb") as f:
         data = f.read()
     try:
@@ -91,9 +104,12 @@ def transcribe(stt_url, wav_path):
     return text
 
 
-def summarize(llm_url, transcript):
+def summarize(llm_url, transcript, model="qwen2.5:7b-instruct-q4_K_M"):
     if not llm_url or not transcript:
         return ""
+    if miniai_client and (":11434" in llm_url or llm_url.rstrip("/").endswith("11434")):
+        prompt = "Summarize this voicemail in two short sentences:\n" + transcript
+        return miniai_client.llm_complete(llm_url, prompt, model)
     payload = json.dumps({"text": transcript, "task": "summarize_voicemail"}).encode()
     try:
         raw = http_post(llm_url, payload, "application/json")
@@ -104,7 +120,7 @@ def summarize(llm_url, transcript):
     if text.startswith("{"):
         try:
             obj = json.loads(text)
-            return (obj.get("summary") or obj.get("text") or "").strip()
+            return (obj.get("summary") or obj.get("text") or obj.get("response") or "").strip()
         except ValueError:
             return text
     return text
@@ -146,7 +162,7 @@ def process_one(cur, cfg, row):
     if not transcript:
         transcript = transcribe(cfg["stt_url"], wav)
     if transcript and not summary:
-        summary = summarize(cfg["llm_url"], transcript)
+        summary = summarize(cfg["llm_url"], transcript, cfg.get("llm_model") or "llama3.2")
     cur.execute(
         "UPDATE pbx_voicemail_message SET transcript=%s, summary=%s WHERE message_id=%s",
         (transcript, summary, mid),

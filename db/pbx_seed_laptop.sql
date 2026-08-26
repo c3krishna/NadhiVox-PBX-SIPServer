@@ -54,10 +54,16 @@ ON CONFLICT (tenant_id, did) DO NOTHING;
 
 INSERT INTO pbx_ivr_menu
     (tenant_id, name, timeout_seconds, timeout_dest_type, timeout_dest,
-     dow_mask, start_minute, end_minute, closed_dest_type, closed_dest, enabled)
+     dow_mask, start_minute, end_minute, closed_dest_type, closed_dest, enabled,
+     prompt_text)
 VALUES
-    (1, 'main', 12, 'voicemail', '1001', 127, 0, 0, 'voicemail', '1001', TRUE)
+    (1, 'main', 12, 'voicemail', '1001', 127, 0, 0, 'voicemail', '1001', TRUE,
+     'Press 1 for extension 1001, press 2 for extension 1002, press 3 for voicemail, or press 0 for the operator.')
 ON CONFLICT (tenant_id, name) DO NOTHING;
+
+UPDATE pbx_ivr_menu SET
+    prompt_text = 'Press 1 for extension 1001, press 2 for extension 1002, press 3 for voicemail, or press 0 for the operator.'
+WHERE tenant_id = 1 AND name = 'main' AND prompt_text = '';
 
 INSERT INTO pbx_ivr_option (menu_id, digit, dest_type, destination)
 SELECT m.menu_id, d.digit, d.dt, d.dest
@@ -112,4 +118,20 @@ ON CONFLICT (queue_id, extension) DO NOTHING;
 
 INSERT INTO pbx_did (tenant_id, did, destination_type, destination, description)
 VALUES (1, '918041999801', 'queue', 'support', 'Support queue')
+ON CONFLICT (tenant_id, did) DO NOTHING;
+
+UPDATE pbx_gateway_settings SET
+    stt_url = CASE WHEN stt_url = '' THEN 'ws://miniai.worktual.tech:5400' ELSE stt_url END,
+    tts_url = CASE WHEN tts_url = '' THEN 'http://miniai.worktual.tech:5410' ELSE tts_url END,
+    llm_url = CASE WHEN llm_url = '' THEN 'http://miniai.worktual.tech:11434' ELSE llm_url END,
+    tts_voice = CASE WHEN tts_voice = '' THEN 'af_heart' ELSE tts_voice END,
+    llm_model = CASE WHEN llm_model IN ('', 'llama3.2') THEN 'qwen2.5:7b-instruct-q4_K_M' ELSE llm_model END
+WHERE settings_id = 1;
+
+INSERT INTO pbx_voicebot (tenant_id, name, match_to, stt_url, tts_url)
+VALUES (1, 'demo-bot', '918041999900', '', '')
+ON CONFLICT (tenant_id, name) DO NOTHING;
+
+INSERT INTO pbx_did (tenant_id, did, destination_type, destination, description)
+VALUES (1, '918041999900', 'voicebot', 'demo-bot', 'MiniAI voicebot')
 ON CONFLICT (tenant_id, did) DO NOTHING;

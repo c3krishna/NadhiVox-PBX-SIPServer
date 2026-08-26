@@ -253,7 +253,12 @@ CREATE TABLE IF NOT EXISTS pbx_gateway_settings (
     smtp_from        VARCHAR(160) NOT NULL DEFAULT '',
     smtp_tls         BOOLEAN      NOT NULL DEFAULT TRUE,
     stt_url          TEXT         NOT NULL DEFAULT '',
-    llm_url          TEXT         NOT NULL DEFAULT ''
+    llm_url          TEXT         NOT NULL DEFAULT '',
+    webhook_url      TEXT         NOT NULL DEFAULT '',
+    webhook_secret   VARCHAR(128) NOT NULL DEFAULT '',
+    tts_url          TEXT         NOT NULL DEFAULT '',
+    tts_voice        VARCHAR(64)  NOT NULL DEFAULT 'af_heart',
+    llm_model        VARCHAR(64)  NOT NULL DEFAULT 'qwen2.5:7b-instruct-q4_K_M'
 );
 
 INSERT INTO pbx_gateway_settings (settings_id)
@@ -281,6 +286,8 @@ CREATE TABLE IF NOT EXISTS pbx_ivr_menu (
     end_minute           INT          NOT NULL DEFAULT 0,
     closed_dest_type     VARCHAR(16)  NOT NULL DEFAULT 'voicemail',
     closed_dest          VARCHAR(64)  NOT NULL DEFAULT '',
+    prompt_text          TEXT         NOT NULL DEFAULT '',
+    prompt_path          TEXT         NOT NULL DEFAULT '',
     enabled              BOOLEAN      NOT NULL DEFAULT TRUE,
     CONSTRAINT pbx_ivr_menu_uniq UNIQUE (tenant_id, name)
 );
@@ -354,5 +361,38 @@ CREATE TABLE IF NOT EXISTS pbx_cdr (
 );
 
 CREATE INDEX IF NOT EXISTS pbx_cdr_started_idx ON pbx_cdr (started_at DESC);
+
+CREATE TABLE IF NOT EXISTS pbx_webhook_event (
+    event_id        BIGSERIAL PRIMARY KEY,
+    tenant_id       INT          NOT NULL DEFAULT 1,
+    event_type      VARCHAR(32)  NOT NULL,
+    call_id         VARCHAR(160) NOT NULL DEFAULT '',
+    caller          VARCHAR(64)  NOT NULL DEFAULT '',
+    callee          VARCHAR(64)  NOT NULL DEFAULT '',
+    disposition     VARCHAR(32)  NOT NULL DEFAULT '',
+    recording_path  TEXT         NOT NULL DEFAULT '',
+    delivered       BOOLEAN      NOT NULL DEFAULT FALSE,
+    attempts        INT          NOT NULL DEFAULT 0,
+    last_error      TEXT         NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    delivered_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS pbx_webhook_pending_idx
+    ON pbx_webhook_event (event_id) WHERE NOT delivered;
+
+CREATE TABLE IF NOT EXISTS pbx_bot_turn (
+    turn_id      BIGSERIAL PRIMARY KEY,
+    call_id      VARCHAR(160) NOT NULL,
+    audio_path   TEXT         NOT NULL DEFAULT '',
+    reply_path   TEXT         NOT NULL DEFAULT '',
+    transcript   TEXT         NOT NULL DEFAULT '',
+    reply_text   TEXT         NOT NULL DEFAULT '',
+    status       VARCHAR(16)  NOT NULL DEFAULT 'queued',
+    created_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS pbx_bot_turn_status_idx
+    ON pbx_bot_turn (status, turn_id);
 
 COMMIT;

@@ -431,6 +431,12 @@ static bool pbx_blind_transfer(const std::string &from_leg, const std::string &t
 static bool pbx_conference_invite(const std::string &from_leg, const std::string &target);
 static void pbx_cdr_start(B2BPair *p);
 static void pbx_cdr_end(const std::string &call_id, const char *disp);
+static void pbx_webhook_enqueue(const char *ev,
+                                const std::string &call_id,
+                                const std::string &caller,
+                                const std::string &callee,
+                                const char *disp,
+                                const std::string &rec_path);
 
 static void pbx_arm_no_answer(B2BPair *p, int seconds) {
     if (seconds <= 0) return;
@@ -581,7 +587,8 @@ static bool pbx_dial_target(B2BPair *p, const std::string &target) {
         p->ivr_name = rr.ivr_name;
         const sipgw::PbxIvrMenu *m = app.store.find_ivr(rr.ivr_name);
         return app.media.start_ivr(p->inbound_id, m ? m->tenant_id : 1,
-            rr.ivr_name, m ? m->timeout_seconds : 12, !p->answered);
+            rr.ivr_name, m ? m->timeout_seconds : 12, !p->answered,
+            m ? m->prompt_path : "");
     }
     if (rr.kind == sipgw::RouteResult::QUEUE) {
         p->queue_name = rr.queue_name;
@@ -619,7 +626,8 @@ static bool pbx_apply_ivr_dest(B2BPair *p, const std::string &dtype,
         p->ivr_name = dest;
         const sipgw::PbxIvrMenu *m = app.store.find_ivr(dest);
         return app.media.start_ivr(p->inbound_id, m ? m->tenant_id : 1, dest,
-                                   m ? m->timeout_seconds : 12, false);
+                                   m ? m->timeout_seconds : 12, false,
+                                   m ? m->prompt_path : "");
     }
     return pbx_dial_target(p, dest);
 }
@@ -655,7 +663,7 @@ static void on_media_app_done(const std::string &call_id,
                       << p->ivr_name << std::flush;
             if (m)
                 app.media.start_ivr(call_id, m->tenant_id, p->ivr_name,
-                                    m->timeout_seconds, false);
+                                    m->timeout_seconds, false, m->prompt_path);
             return;
         }
         dtype = o->dest_type;
@@ -691,6 +699,8 @@ static void pbx_cdr_start(B2BPair *p) {
         "VALUES (1, %s, %s, %s, 'trying')",
         cid.c_str(), from.c_str(), to.c_str());
     app.db->exec_async(sql);
+    pbx_webhook_enqueue("call.start", p->inbound_id, p->caller,
+                        p->original_called, "trying", "");
 }
 
 static void pbx_cdr_end(const std::string &call_id, const char *disp) {
@@ -703,6 +713,28 @@ static void pbx_cdr_end(const std::string &call_id, const char *disp) {
         "duration_sec = GREATEST(0, EXTRACT(EPOCH FROM (now() - started_at))::int), "
         "disposition = %s WHERE call_id = %s AND ended_at IS NULL",
         d.c_str(), cid.c_str());
+    app.db->exec_async(sql);
+}
+
+static void pbx_webhook_enqueue(const char *ev,
+                                const std::string &call_id,
+                                const std::string &caller,
+                                const std::string &callee,
+                                const char *disp,
+                                const std::string &rec_path) {
+    if (!app.db || !ev) return;
+    std::string et = app.db->quote(ev);
+    std::string cid = app.db->quote(call_id);
+    std::string from = app.db->quote(caller);
+    std::string to = app.db->quote(callee);
+    std::string d = app.db->quote(disp ? disp : "");
+    std::string rec = app.db->quote(rec_path);
+    char sql[2048];
+    snprintf(sql, sizeof(sql),
+        "INSERT INTO pbx_webhook_event "
+        "(event_type, call_id, caller, callee, disposition, recording_path) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        et.c_str(), cid.c_str(), from.c_str(), to.c_str(), d.c_str(), rec.c_str());
     app.db->exec_async(sql);
 }
 
@@ -1170,7 +1202,8 @@ public:
                 std::cout << "\n[IVR] " << call_id << " menu=" << rr.ivr_name
                           << " did=" << rr.matched_did << std::flush;
                 app.media.start_ivr(call_id, m ? m->tenant_id : 1, rr.ivr_name,
-                                    m ? m->timeout_seconds : 12, true);
+                                    m ? m->timeout_seconds : 12, true,
+                                    m ? m->prompt_path : "");
                 pbx_cdr_start(p);
                 return;
             }
@@ -1407,6 +1440,8 @@ public:
             }
             const char *disp = qp->answered ? "answered" : "noanswer";
             pbx_cdr_end(qp->inbound_id, disp);
+            pbx_webhook_enqueue("call.end", qp->inbound_id, qp->caller,
+                                qp->original_called, disp, "");
             qp->cdr_open = false;
         }
 
