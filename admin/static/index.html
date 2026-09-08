@@ -38,7 +38,10 @@ nav a{color:#90cdf4;margin-right:12px}
     <a href="#crm">CRM</a>
     <a href="#settings">SIP log</a>
   </nav>
-  <div id="tokenbar">Token <input id="tok" type="password" value="changeme" style="width:140px"/></div>
+  <div id="tokenbar">
+    Tenant <input id="tid" type="number" value="1" style="width:56px" title="tenant_id for create/list"/>
+    Token <input id="tok" type="password" value="changeme" style="width:140px"/>
+  </div>
 </header>
 <main>
 <section id="tenants">
@@ -74,6 +77,7 @@ nav a{color:#90cdf4;margin-right:12px}
     <div><label>Save forwarding for ID</label><input id="a_id" type="number" placeholder="extension_id"/></div>
   </div>
   <button onclick="saveAgentFwd()">Save DND / record / forwarding</button>
+  <button onclick="deleteAgent()">Delete agent</button>
   <p style="font-size:12px;color:#9aa7b8;margin-top:12px">
     Phone star-codes (from the extension itself):
     <code>*78</code>/<code>*79</code> DND on/off,
@@ -101,6 +105,18 @@ nav a{color:#90cdf4;margin-right:12px}
     <div><label>Match From</label><input id="d_from"/></div>
   </div>
   <button onclick="createDid()">Create DID</button>
+  <div class="row">
+    <div><label>DID ID (modify / delete)</label><input id="d_id" type="number" placeholder="did_id"/></div>
+  </div>
+  <button onclick="saveDid()">Save DID</button>
+  <button onclick="deleteDid()">Delete DID</button>
+  <p style="color:#9aa7b8;font-size:13px">Upload CSV (one DID per line). Formats:
+    <code>918041999001,1001</code> (maps to extension) or
+    <code>918041999800,ivr,main</code>. Applies to the tenant ID above.
+    Gateway reloads within 60s.</p>
+  <label>CSV</label>
+  <textarea id="d_csv" rows="5" style="width:100%;font-family:monospace" placeholder="did,extension&#10;918041999001,1001"></textarea>
+  <button onclick="uploadDids()">Upload DID list</button>
   <div id="d_list"></div>
 </section>
 <section id="trunks">
@@ -122,6 +138,17 @@ nav a{color:#90cdf4;margin-right:12px}
     <div><label>Auth secret</label><input id="k_pass" type="password"/></div>
   </div>
   <button onclick="createTrunk()">Create trunk</button>
+  <div class="row">
+    <div><label>Trunk ID (modify / delete)</label><input id="k_id" type="number" placeholder="trunk_id"/></div>
+  </div>
+  <button onclick="saveTrunk()">Save trunk</button>
+  <button onclick="deleteTrunk()">Delete trunk</button>
+  <p style="color:#9aa7b8;font-size:13px">
+    Multiple providers per tenant. Outbound PSTN uses this tenant’s trunks
+    (register_dids prefix match, else first trunk). Inbound INVITE from the
+    proxy host is matched to DIDs below. After adding a trunk that must
+    REGISTER, restart <code>sipgw_app</code> once.
+  </p>
   <div id="k_list"></div>
 </section>
 <section id="bots">
@@ -197,11 +224,15 @@ nav a{color:#90cdf4;margin-right:12px}
 </main>
 <script>
 const tok = () => document.getElementById('tok').value;
+const tid = () => +document.getElementById('tid').value || 1;
 const hdr = () => ({Authorization:'Bearer '+tok(), 'Content-Type':'application/json'});
 async function api(path, opt){
   const r = await fetch(path, Object.assign({headers:hdr()}, opt||{}));
   if(!r.ok) throw new Error(await r.text());
   return r.json();
+}
+function qtid(path){
+  return path + (path.indexOf('?')>=0 ? '&' : '?') + 'tenant_id=' + tid();
 }
 function table(el, rows){
   if(!rows.length){ el.innerHTML='<p>none</p>'; return; }
@@ -212,9 +243,9 @@ function table(el, rows){
 async function refresh(){
   try{
     table(document.getElementById('t_list'), await api('/api/tenants'));
-    table(document.getElementById('a_list'), await api('/api/agents'));
-    table(document.getElementById('d_list'), await api('/api/dids'));
-    table(document.getElementById('k_list'), await api('/api/trunks'));
+    table(document.getElementById('a_list'), await api(qtid('/api/agents')));
+    table(document.getElementById('d_list'), await api(qtid('/api/dids')));
+    table(document.getElementById('k_list'), await api(qtid('/api/trunks')));
     table(document.getElementById('b_list'), await api('/api/voicebots'));
     table(document.getElementById('i_list'), await api('/api/ivr'));
     table(document.getElementById('vm_boxes'), await api('/api/mailboxes'));
@@ -241,12 +272,13 @@ async function refresh(){
 }
 async function createTenant(){
   await api('/api/tenants',{method:'POST',body:JSON.stringify({
-    tenant_name:t_name.value, sip_domain:t_dom.value, max_agents:+t_agents.value, max_trunks:5})});
+    tenant_name:t_name.value, sip_domain:t_dom.value, max_agents:+t_agents.value, max_trunks:8})});
   refresh();
 }
 async function createAgent(){
+  document.getElementById('a_tid').value = tid();
   await api('/api/agents',{method:'POST',body:JSON.stringify({
-    tenant_id:+a_tid.value, extension:a_ext.value, sip_domain:a_dom.value,
+    tenant_id:tid(), extension:a_ext.value, sip_domain:a_dom.value,
     password:a_pw.value, outbound_cli:a_cli.value, record_calls:a_rec.checked,
     webrtc_allowed:a_webrtc.checked, dnd:a_dnd.checked,
     cf_unconditional:a_cfu.value, cf_busy:a_cfb.value,
@@ -257,20 +289,51 @@ async function saveAgentFwd(){
   await api('/api/agents',{method:'PUT',body:JSON.stringify({
     extension_id:+a_id.value, dnd:a_dnd.checked, record_calls:a_rec.checked,
     cf_unconditional:a_cfu.value, cf_busy:a_cfb.value,
-    cf_no_answer:a_cfna.value, cf_unreachable:a_cfur.value})});
+    cf_no_answer:a_cfna.value, cf_unreachable:a_cfur.value,
+    password:a_pw.value, webrtc_allowed:a_webrtc.checked, outbound_cli:a_cli.value})});
+  refresh();
+}
+async function deleteAgent(){
+  await api('/api/agents?extension_id='+a_id.value,{method:'DELETE'});
   refresh();
 }
 async function createDid(){
   await api('/api/dids',{method:'POST',body:JSON.stringify({
-    tenant_id:+d_tid.value, did:d_did.value, destination_type:d_type.value,
+    tenant_id:tid(), did:d_did.value, destination_type:d_type.value,
     destination:d_dest.value, match_from:d_from.value})});
+  refresh();
+}
+async function saveDid(){
+  await api('/api/dids',{method:'PUT',body:JSON.stringify({
+    did_id:+d_id.value, tenant_id:tid(), did:d_did.value, destination_type:d_type.value,
+    destination:d_dest.value, match_from:d_from.value, enabled:true})});
+  refresh();
+}
+async function deleteDid(){
+  await api('/api/dids?did_id='+d_id.value,{method:'DELETE'});
+  refresh();
+}
+async function uploadDids(){
+  await api('/api/dids/upload',{method:'POST',body:JSON.stringify({
+    tenant_id:tid(), csv:d_csv.value, default_type:'extension'})});
   refresh();
 }
 async function createTrunk(){
   await api('/api/trunks',{method:'POST',body:JSON.stringify({
-    tenant_id:+k_tid.value, name:k_name.value, sip_proxy_host:k_host.value,
+    tenant_id:tid(), name:k_name.value, sip_proxy_host:k_host.value,
     profile:k_prof.value, codec_prefs:k_codec.value, register_required:k_reg.checked,
     auth_username:k_user.value, auth_password:k_pass.value})});
+  refresh();
+}
+async function saveTrunk(){
+  await api('/api/trunks',{method:'PUT',body:JSON.stringify({
+    trunk_id:+k_id.value, tenant_id:tid(), name:k_name.value, sip_proxy_host:k_host.value,
+    profile:k_prof.value, codec_prefs:k_codec.value, register_required:k_reg.checked,
+    auth_username:k_user.value, auth_password:k_pass.value, enabled:true})});
+  refresh();
+}
+async function deleteTrunk(){
+  await api('/api/trunks?trunk_id='+k_id.value,{method:'DELETE'});
   refresh();
 }
 async function createBot(){
@@ -293,6 +356,7 @@ async function saveSettings(){
     llm_url:s_llm.value, llm_model:s_model.value,
     webhook_url:s_hook.value, webhook_secret:s_hsec.value})});
 }
+document.getElementById('tid').addEventListener('change', refresh);
 refresh();
 </script>
 </body>

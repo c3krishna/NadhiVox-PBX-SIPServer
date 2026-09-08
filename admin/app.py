@@ -151,7 +151,7 @@ def create_agent(body: AgentIn, authorization: Optional[str] = Header(None)):
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                RETURNING extension_id""",
             (body.tenant_id, body.extension, body.sip_domain, body.display_name,
-             body.sip_domain, digest, None, body.webrtc_allowed, body.outbound_cli,
+             body.sip_domain, digest, body.password or None, body.webrtc_allowed, body.outbound_cli,
              body.call_limit, body.dnd, body.cf_unconditional, body.cf_busy,
              body.cf_no_answer, body.cf_unreachable, body.vm_enabled,
              body.record_calls, body.agent_label),
@@ -169,6 +169,10 @@ class AgentFwdIn(BaseModel):
     cf_busy: str = ""
     cf_no_answer: str = ""
     cf_unreachable: str = ""
+    password: str = ""
+    webrtc_allowed: Optional[bool] = None
+    outbound_cli: Optional[str] = None
+    enabled: Optional[bool] = None
 
 
 @app.put("/api/agents")
@@ -178,7 +182,7 @@ def put_agent(body: AgentFwdIn, authorization: Optional[str] = Header(None)):
         cur.execute(
             "UPDATE pbx_extension SET dnd=%s, record_calls=%s, "
             "cf_unconditional=%s, cf_busy=%s, cf_no_answer=%s, cf_unreachable=%s "
-            "WHERE extension_id=%s RETURNING extension_id, extension, dnd, "
+            "WHERE extension_id=%s RETURNING extension_id, extension, sip_domain, dnd, "
             "record_calls, cf_unconditional, cf_busy, cf_no_answer, cf_unreachable",
             (body.dnd, body.record_calls, body.cf_unconditional.strip(),
              body.cf_busy.strip(), body.cf_no_answer.strip(),
@@ -187,8 +191,34 @@ def put_agent(body: AgentFwdIn, authorization: Optional[str] = Header(None)):
         row = cur.fetchone()
         if not row:
             raise HTTPException(404, "agent not found")
+        if body.password:
+            digest = ha1(row["extension"], row["sip_domain"], body.password)
+            cur.execute(
+                "UPDATE pbx_extension SET password=%s, ha1=%s WHERE extension_id=%s",
+                (body.password, digest, body.extension_id),
+            )
+        if body.webrtc_allowed is not None:
+            cur.execute("UPDATE pbx_extension SET webrtc_allowed=%s WHERE extension_id=%s",
+                        (body.webrtc_allowed, body.extension_id))
+        if body.outbound_cli is not None:
+            cur.execute("UPDATE pbx_extension SET outbound_cli=%s WHERE extension_id=%s",
+                        (body.outbound_cli, body.extension_id))
+        if body.enabled is not None:
+            cur.execute("UPDATE pbx_extension SET enabled=%s WHERE extension_id=%s",
+                        (body.enabled, body.extension_id))
         c.commit()
         return dict(row)
+
+
+@app.delete("/api/agents")
+def delete_agent(extension_id: int, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor() as cur:
+        cur.execute("DELETE FROM pbx_extension WHERE extension_id=%s", (extension_id,))
+        if cur.rowcount < 1:
+            raise HTTPException(404, "agent not found")
+        c.commit()
+    return {"ok": True, "extension_id": extension_id}
 
 
 class DidIn(BaseModel):
@@ -231,6 +261,94 @@ def create_did(body: DidIn, authorization: Optional[str] = Header(None)):
         return dict(row)
 
 
+class DidPut(DidIn):
+    did_id: int
+    enabled: bool = True
+
+
+@app.put("/api/dids")
+def put_did(body: DidPut, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    if body.destination_type not in ("extension", "application", "provider", "voicemail", "voicebot", "ivr", "queue"):
+        raise HTTPException(400, "bad destination_type")
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """UPDATE pbx_did SET tenant_id=%s, did=%s, destination_type=%s, destination=%s,
+               match_from=%s, match_to=%s, description=%s, enabled=%s
+               WHERE did_id=%s RETURNING *""",
+            (body.tenant_id, body.did, body.destination_type, body.destination,
+             body.match_from, body.match_to, body.description, body.enabled, body.did_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "did not found")
+        c.commit()
+        return dict(row)
+
+
+@app.delete("/api/dids")
+def delete_did(did_id: int, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor() as cur:
+        cur.execute("DELETE FROM pbx_did WHERE did_id=%s", (did_id,))
+        if cur.rowcount < 1:
+            raise HTTPException(404, "did not found")
+        c.commit()
+    return {"ok": True, "did_id": did_id}
+
+
+class DidBulkIn(BaseModel):
+    tenant_id: int
+    csv: str
+    default_type: str = "extension"
+
+
+@app.post("/api/dids/upload")
+def upload_dids(body: DidBulkIn, authorization: Optional[str] = Header(None)):
+    """CSV lines: did,destination_type,destination[,match_from]
+    destination_type may be omitted (uses default_type; destination is then the extension).
+    """
+    auth(authorization)
+    dest_ok = ("extension", "application", "provider", "voicemail", "voicebot", "ivr", "queue")
+    created, updated, errors = 0, 0, []
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        for raw in body.csv.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or line.lower().startswith("did"):
+                continue
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 2:
+                errors.append(line)
+                continue
+            did = parts[0]
+            if len(parts) == 2:
+                dtype, dest = body.default_type, parts[1]
+                match_from = ""
+            else:
+                dtype, dest = parts[1], parts[2]
+                match_from = parts[3] if len(parts) > 3 else ""
+            if dtype not in dest_ok:
+                errors.append(line)
+                continue
+            cur.execute(
+                """INSERT INTO pbx_did (tenant_id, did, destination_type, destination, match_from)
+                   VALUES (%s,%s,%s,%s,%s)
+                   ON CONFLICT (tenant_id, did) DO UPDATE
+                     SET destination_type = EXCLUDED.destination_type,
+                         destination = EXCLUDED.destination,
+                         match_from = EXCLUDED.match_from
+                   RETURNING (xmax = 0) AS inserted""",
+                (body.tenant_id, did, dtype, dest, match_from),
+            )
+            row = cur.fetchone()
+            if row and row.get("inserted"):
+                created += 1
+            else:
+                updated += 1
+        c.commit()
+    return {"created": created, "updated": updated, "errors": errors}
+
+
 class TrunkIn(BaseModel):
     tenant_id: int
     name: str
@@ -268,10 +386,10 @@ def create_trunk(body: TrunkIn, authorization: Optional[str] = Header(None)):
         t = cur.fetchone()
         if not t:
             raise HTTPException(404, "tenant not found")
-        cap = min(int(t["max_trunks"] or 5), 5)
+        cap = max(int(t["max_trunks"] or 5), 1)
         cur.execute("SELECT COUNT(*) AS n FROM pbx_sip_trunk WHERE tenant_id=%s", (body.tenant_id,))
         if cur.fetchone()["n"] >= cap:
-            raise HTTPException(400, "max 5 SIP trunks per tenant")
+            raise HTTPException(400, "max SIP trunks for this tenant reached")
         cur.execute(
             """INSERT INTO pbx_sip_trunk
                (tenant_id, name, sip_proxy_host, sip_proxy_port, sip_domain, register_required,
@@ -285,6 +403,48 @@ def create_trunk(body: TrunkIn, authorization: Optional[str] = Header(None)):
         row = cur.fetchone()
         c.commit()
         return dict(row)
+
+
+class TrunkPut(TrunkIn):
+    trunk_id: int
+    enabled: bool = True
+
+
+@app.put("/api/trunks")
+def put_trunk(body: TrunkPut, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """UPDATE pbx_sip_trunk SET name=%s, sip_proxy_host=%s, sip_proxy_port=%s,
+               sip_domain=%s, register_required=%s, auth_username=%s,
+               auth_realm=%s, profile=%s, codec_prefs=%s, register_dids=%s,
+               pivot_number=%s, enabled=%s
+               WHERE trunk_id=%s AND tenant_id=%s RETURNING trunk_id, name""",
+            (body.name, body.sip_proxy_host, body.sip_proxy_port,
+             body.sip_domain or body.sip_proxy_host, body.register_required,
+             body.auth_username, body.auth_realm or body.sip_domain,
+             body.profile, body.codec_prefs, body.register_dids, body.pivot_number,
+             body.enabled, body.trunk_id, body.tenant_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "trunk not found")
+        if body.auth_password:
+            cur.execute("UPDATE pbx_sip_trunk SET auth_password=%s WHERE trunk_id=%s",
+                        (body.auth_password, body.trunk_id))
+        c.commit()
+        return dict(row)
+
+
+@app.delete("/api/trunks")
+def delete_trunk(trunk_id: int, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor() as cur:
+        cur.execute("DELETE FROM pbx_sip_trunk WHERE trunk_id=%s", (trunk_id,))
+        if cur.rowcount < 1:
+            raise HTTPException(404, "trunk not found")
+        c.commit()
+    return {"ok": True, "trunk_id": trunk_id}
 
 
 class SettingsIn(BaseModel):

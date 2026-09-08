@@ -3,7 +3,7 @@
 -- Domain/realm = worktual.tech (gateway IP in the SIP URI also works).
 
 INSERT INTO pbx_tenant (tenant_name, sip_domain, enabled, max_agents, max_trunks)
-VALUES ('worktual', 'worktual.tech', TRUE, 50, 5)
+VALUES ('worktual', 'worktual.tech', TRUE, 50, 8)
 ON CONFLICT (tenant_name) DO UPDATE
     SET sip_domain = EXCLUDED.sip_domain,
         enabled    = TRUE;
@@ -44,6 +44,19 @@ WHERE tenant_id = 1
       '1006','1007','1008','1009','1010',
       '1011','1012','1013','1014','1015',
       '1016','1017','1018','1019','1020');
+
+INSERT INTO pbx_sip_trunk
+    (tenant_id, name, sip_proxy_host, sip_proxy_port, sip_domain,
+     register_required, auth_username, auth_password, auth_realm,
+     profile, codec_prefs, register_dids, enabled)
+VALUES
+    (1, 'AIRTEL', '192.168.12.166', 5060, '192.168.12.166',
+     FALSE, '914440004429', '', '192.168.12.166',
+     'airtel', 'PCMA,PCMU,G722', '914440004429', TRUE)
+ON CONFLICT (tenant_id, name) DO UPDATE
+    SET sip_proxy_host = EXCLUDED.sip_proxy_host,
+        sip_proxy_port = EXCLUDED.sip_proxy_port,
+        enabled = TRUE;
 
 INSERT INTO pbx_did (tenant_id, did, destination_type, destination, description)
 VALUES

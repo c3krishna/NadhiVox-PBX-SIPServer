@@ -192,9 +192,10 @@ struct B2BPair {
     std::string conf_pending;
     std::string consult_id;
     std::string consult_from;
+    int tenant_id;
 
     B2BPair() : answered(false), hops(0), in_queue(false), queue_idx(0),
-                queue_start(0), dtmf_feat(0), cdr_open(false) {}
+                queue_start(0), dtmf_feat(0), cdr_open(false), tenant_id(0) {}
 };
 
 static const int PBX_MAX_FORWARD_HOPS = 5;
@@ -594,6 +595,8 @@ static bool pbx_dial_target(B2BPair *p, const std::string &target) {
             to_app ? app.cfg.find_application(rr.peer_name) : NULL;
         const sipgw::ServiceProviderConfig *sp =
             to_app ? NULL : app.cfg.find_provider(rr.peer_name);
+        if (!sp && !to_app && app.store.loaded())
+            sp = app.store.find_provider_by_name(rr.peer_name);
         if (!ap && !sp) return false;
         IPAddress peer_ip; unsigned short peer_port = 5060; std::string dom;
         bool ok = to_app ? peer_from_application(*ap, peer_ip, peer_port, dom)
@@ -647,18 +650,24 @@ static bool pbx_dial_target(B2BPair *p, const std::string &target) {
         return pbx_queue_ring(p) || true; // stay on MOH even if nobody is free
     }
 
-    // ---- external number: fall back to INI provider routing ----
-    sipgw::RouteDecision d = sipgw::select_route(app.cfg, target, "provider");
-    if (!d.ok || !d.provider) return false;
+    // ---- external number: tenant SIP trunk (admin panel), not INI ----
+    const sipgw::ServiceProviderConfig *sp = NULL;
+    if (app.store.loaded())
+        sp = app.store.pick_trunk(p->tenant_id, target);
+    if (!sp) {
+        sipgw::RouteDecision d = sipgw::select_route(app.cfg, target, "provider");
+        if (d.ok) sp = d.provider;
+    }
+    if (!sp) return false;
     IPAddress peer_ip; unsigned short peer_port = 5060; std::string dom;
-    if (!peer_from_provider(*d.provider, peer_ip, peer_port, dom)) return false;
+    if (!peer_from_provider(*sp, peer_ip, peer_port, dom)) return false;
     std::string oid = dial_sip_peer(peer_ip, peer_port, dom,
-                                    target, p->caller, inj_in, d.provider);
+                                    target, p->caller, inj_in, sp);
     if (oid.empty()) return false;
     b2b_attach_outbound(p, oid);
     p->current_ext.clear();
     std::cout << "\n[PBX] " << p->inbound_id << " -> external " << target
-              << " via provider:" << d.name << " call=" << oid << std::flush;
+              << " via provider:" << sp->sp_name << " call=" << oid << std::flush;
     return true;
 }
 
@@ -1520,6 +1529,7 @@ public:
                     p->caller = caller;
                     p->original_called = user;
                     p->visited.push_back(user);
+                    p->tenant_id = rr.extension->tenant_id;
                     app.b2b_by_id[call_id] = p;
                     pbx_cdr_start(p);
                     pbx_maybe_record(p, user);
@@ -1541,6 +1551,8 @@ public:
                     to_app ? app.cfg.find_application(rr.peer_name) : NULL;
                 const sipgw::ServiceProviderConfig *sp =
                     to_app ? NULL : app.cfg.find_provider(rr.peer_name);
+                if (!sp && !to_app && app.store.loaded())
+                    sp = app.store.find_provider_by_name(rr.peer_name);
                 if (ap || sp) {
                     IPAddress peer_ip; unsigned short peer_port = 5060;
                     std::string pdomain;
@@ -1669,6 +1681,7 @@ public:
                 p->caller = ext;
                 p->original_called = user;
                 p->answered = true;
+                p->tenant_id = caller_ext->tenant_id;
                 app.b2b_by_id[call_id] = p;
                 if (!needs_dest && !pbx_apply_feature(ext, action, dest)) {
                     b2b_unlink(call_id);
@@ -1694,6 +1707,7 @@ public:
                 p->inbound_id = call_id;
                 p->caller = cli;
                 p->original_called = user;
+                p->tenant_id = caller_ext->tenant_id;
                 app.b2b_by_id[call_id] = p;
                 pbx_cdr_start(p);
                 pbx_maybe_record(p, user);
@@ -1703,6 +1717,16 @@ public:
                 }
                 return;
             }
+        }
+
+        const sipgw::ServiceProviderConfig *from_trunk =
+            app.store.loaded() ? app.store.find_trunk_by_source_ip(from_ip) : NULL;
+        if (from_trunk) {
+            std::cerr << "\n[PBX] unknown DID " << user
+                      << " from trunk " << from_trunk->sp_name
+                      << " — map it under admin DIDs" << std::flush;
+            agent->end_call(call_id);
+            return;
         }
 
         // 1) Optional WebRTC browser target
@@ -1740,10 +1764,10 @@ public:
             return;
         }
 
-        // 2) Primary: SIP B2BUA provider <-> multi application/SBC (no UNS UDP)
+        // 2) Legacy INI application/SBC hairpin (optional; PBX uses trunks+DIDs).
         if (!app.cfg.has_applications()) {
-            std::cerr << "\n[CALL] no [application.*]/SBC peer and no WebRTC "
-                         "target — rejecting" << std::flush;
+            std::cerr << "\n[CALL] no PBX route and no [application.*] peer — rejecting"
+                      << std::flush;
             agent->end_call(call_id);
             return;
         }
@@ -2316,6 +2340,11 @@ static void pbx_refresh_tick() {
         app.store.refresh(*app.db);
         if (app.registrar)
             app.registrar->load_extensions(app.store.all_extensions());
+        if (!app.store.db_trunks().empty()) {
+            app.cfg.providers = app.store.db_trunks();
+            if (app.cfg.default_provider.empty() && !app.cfg.providers.empty())
+                app.cfg.default_provider = app.cfg.providers[0].sp_name;
+        }
     }
     app.refresh_timer->expires_from_now(
         Timing::seconds(app.cfg.pbx_refresh_seconds));
@@ -2419,7 +2448,8 @@ int main(int argc, char *argv[]) {
               << " webrtc=" << (app.cfg.webrtc.present ? "yes" : "no")
               << "\n" << std::flush;
 
-    if (!app.cfg.has_applications() && !app.cfg.webrtc.present) {
+    if (!app.cfg.has_applications() && !app.cfg.webrtc.present &&
+        !app.cfg.db_enabled) {
         std::cerr << "WARN: neither [application.*]/SBC nor [webrtc] enabled;"
                      " inbound calls will be rejected\n";
     }
@@ -2457,6 +2487,8 @@ int main(int argc, char *argv[]) {
         app.router = new sipgw::ExtensionRouter(app.store, *app.registrar);
         if (!app.store.db_trunks().empty()) {
             app.cfg.providers = app.store.db_trunks();
+            if (app.cfg.default_provider.empty())
+                app.cfg.default_provider = app.cfg.providers[0].sp_name;
             std::cout << "\nPBX: using " << app.cfg.providers.size()
                       << " SIP trunks from database" << std::flush;
         }

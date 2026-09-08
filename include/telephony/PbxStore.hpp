@@ -377,6 +377,51 @@ public:
     const std::vector<PbxVoicebot> &voicebots() const { return bots_; }
     const std::vector<ServiceProviderConfig> &db_trunks() const { return trunks_; }
 
+    // Outbound: prefer a trunk whose register_dids prefix matches `called`,
+    // else the first enabled trunk for the tenant (or any trunk if tenant=0).
+    const ServiceProviderConfig *pick_trunk(int tenant_id,
+                                              const std::string &called) const {
+        const ServiceProviderConfig *first_tenant = NULL;
+        const ServiceProviderConfig *first_any = NULL;
+        const ServiceProviderConfig *did_hit = NULL;
+        for (size_t i = 0; i < trunks_.size(); ++i) {
+            const ServiceProviderConfig &sp = trunks_[i];
+            if (!first_any) first_any = &sp;
+            if (tenant_id && sp.tenant_id != tenant_id) continue;
+            if (!first_tenant) first_tenant = &sp;
+            for (size_t d = 0; d < sp.register_dids.size(); ++d) {
+                const std::string &pat = sp.register_dids[d];
+                if (pat.empty()) continue;
+                if (called == pat ||
+                    (called.size() >= pat.size() &&
+                     called.compare(0, pat.size(), pat) == 0)) {
+                    did_hit = &sp;
+                    break;
+                }
+            }
+            if (did_hit) return did_hit;
+        }
+        if (first_tenant) return first_tenant;
+        return first_any;
+    }
+
+    const ServiceProviderConfig *find_trunk_by_source_ip(const std::string &ip) const {
+        if (ip.empty()) return NULL;
+        for (size_t i = 0; i < trunks_.size(); ++i) {
+            const ServiceProviderConfig &sp = trunks_[i];
+            if (sp.sip_proxy_host == ip) return &sp;
+            if (!sp.outbound_proxy_host.empty() && sp.outbound_proxy_host == ip)
+                return &sp;
+        }
+        return NULL;
+    }
+
+    const ServiceProviderConfig *find_provider_by_name(const std::string &name) const {
+        for (size_t i = 0; i < trunks_.size(); ++i)
+            if (trunks_[i].sp_name == name) return &trunks_[i];
+        return NULL;
+    }
+
     const PbxExtension *find_by_aor(const std::string &aor) const {
         std::map<std::string, PbxExtension>::const_iterator i = by_aor_.find(aor);
         return i == by_aor_.end() ? NULL : &i->second;
@@ -591,6 +636,13 @@ private:
         by_ext_tenant_.swap(by_ext_tenant);
         by_did_.swap(by_did);
         loaded_ = true;
+        db.exec_async(trunk_sql(),
+                      boost::bind(&PbxStore::on_trunks, this,
+                                  boost::ref(db), _1));
+    }
+
+    void on_trunks(PgDatabase &db, const PgResult &trk) {
+        if (trk.ok()) load_trunks(trk);
         db.exec_async(ivr_sql(),
                       boost::bind(&PbxStore::on_ivr, this,
                                   boost::ref(db), _1));
@@ -672,7 +724,6 @@ private:
         trunks_.clear();
         if (!r.ok()) return;
         for (int i = 0; i < r.rows(); ++i) {
-            if (trunks_.size() >= 5) break;
             ServiceProviderConfig sp;
             sp.tenant_id = (int)r.get_long(i, "tenant_id");
             sp.sp_name = r.get(i, "name");

@@ -174,7 +174,7 @@ public:
                 dtype = tr->dest_type;
                 dest = tr->dest;
             }
-            return apply_destination(dtype, dest, d->did, holiday);
+            return apply_destination(dtype, dest, d->did, holiday, d->tenant_id);
             } // from_ok && to_ok
         }
 
@@ -210,11 +210,13 @@ private:
     RouteResult apply_destination(const std::string &dtype,
                                   const std::string &dest,
                                   const std::string &matched_did,
-                                  bool holiday = false) const {
+                                  bool holiday = false,
+                                  int tenant_id = 0) const {
         RouteResult r;
         r.matched_did = matched_did;
         if (dtype == "extension") {
-            const PbxExtension *de = store_.find_by_extension(dest);
+            const PbxExtension *de = store_.find_by_extension(dest, tenant_id);
+            if (!de) de = store_.find_by_extension(dest);
             if (de) {
                 RouteResult er = build_extension_result(*de);
                 er.matched_did = matched_did;
@@ -247,7 +249,7 @@ private:
             const PbxIvrMenu *m = store_.find_ivr(dest);
             if (m && (holiday || !m->is_open_now()) && !m->closed_dest.empty())
                 return apply_destination(m->closed_dest_type, m->closed_dest,
-                                         matched_did, holiday);
+                                         matched_did, holiday, tenant_id);
             r.kind = RouteResult::IVR;
             r.ivr_name = dest;
             return r;

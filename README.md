@@ -2,6 +2,18 @@
 
 One process, **one thread**, many concurrent calls.
 
+## Application documents
+
+| Doc | Contents |
+|---|---|
+| [docs/README.md](docs/README.md) | Document index |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System and process architecture |
+| [docs/CALL_FLOWS.md](docs/CALL_FLOWS.md) | SIP / RTP / worker sequences |
+| [docs/ADMIN_MANUAL.md](docs/ADMIN_MANUAL.md) | Admin panel setup and configuration |
+| [docs/FEATURE_CODES.md](docs/FEATURE_CODES.md) | Star-codes and in-call DTMF |
+| [docs/ADMIN_API.md](docs/ADMIN_API.md) | Admin HTTP API |
+| [DEPLOYMENT.md](DEPLOYMENT.md) | Hosts, ports, workers, start order |
+
 ## Topology
 
 ```
