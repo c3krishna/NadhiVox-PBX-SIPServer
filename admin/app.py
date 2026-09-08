@@ -161,6 +161,36 @@ def create_agent(body: AgentIn, authorization: Optional[str] = Header(None)):
         return dict(row)
 
 
+class AgentFwdIn(BaseModel):
+    extension_id: int
+    dnd: bool = False
+    record_calls: bool = False
+    cf_unconditional: str = ""
+    cf_busy: str = ""
+    cf_no_answer: str = ""
+    cf_unreachable: str = ""
+
+
+@app.put("/api/agents")
+def put_agent(body: AgentFwdIn, authorization: Optional[str] = Header(None)):
+    auth(authorization)
+    with db() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "UPDATE pbx_extension SET dnd=%s, record_calls=%s, "
+            "cf_unconditional=%s, cf_busy=%s, cf_no_answer=%s, cf_unreachable=%s "
+            "WHERE extension_id=%s RETURNING extension_id, extension, dnd, "
+            "record_calls, cf_unconditional, cf_busy, cf_no_answer, cf_unreachable",
+            (body.dnd, body.record_calls, body.cf_unconditional.strip(),
+             body.cf_busy.strip(), body.cf_no_answer.strip(),
+             body.cf_unreachable.strip(), body.extension_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "agent not found")
+        c.commit()
+        return dict(row)
+
+
 class DidIn(BaseModel):
     tenant_id: int
     did: str

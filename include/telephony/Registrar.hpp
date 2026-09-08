@@ -300,7 +300,8 @@ public:
 
         char extra[768];
         snprintf(extra, sizeof(extra),
-                 "Contact: %s;expires=%u\r\nDate: %s\r\n",
+                 "Contact: %s;expires=%u\r\nDate: %s\r\n"
+                 "Allow-Events: message-summary\r\n",
                  raw_contact.c_str(), expires, http_date().c_str());
         r.code = 200;
         r.response = build_response(req, 200, "OK", extra, 0);

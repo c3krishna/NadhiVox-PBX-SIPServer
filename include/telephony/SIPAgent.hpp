@@ -3149,6 +3149,10 @@ public :
                                 const std::string &refer_to) {
         (void)call_id; (void)refer_to;
     }
+    virtual void incoming_info(const std::string &call_id,
+                               const std::string &body) {
+        (void)call_id; (void)body;
+    }
 
 
 };
@@ -3189,6 +3193,10 @@ public :
     void set_register_handler(const RegisterHandler &h) {
         register_handler_ = h;
     }
+    typedef RegisterHandler SubscribeHandler;
+    void set_subscribe_handler(const SubscribeHandler &h) {
+        subscribe_handler_ = h;
+    }
     /* SIPGW-EXT: outbound REGISTER outcome → RegistrationManager */
     typedef boost::function<void(const std::string &call_id,
                                  const std::string &did,
@@ -3198,6 +3206,7 @@ public :
     }
 private :
     RegisterHandler register_handler_;
+    SubscribeHandler subscribe_handler_;
     RegisterOutcomeHandler register_outcome_handler_;
     uint32_t Register_CSeq_Value_;
     std::string pivotNumber_;
@@ -3796,6 +3805,17 @@ private :
                 }
                 return;
             }
+            if (subscribe_handler_ && request.method == "SUBSCRIBE") {
+                std::string resp;
+                if (subscribe_handler_(request, bytes, from_end_point, resp)
+                    && !resp.empty()) {
+                    SharedBuffer::Pointer rb = new SharedBuffer(resp.size());
+                    memcpy(rb->bytes().begin(), resp.data(), resp.size());
+                    send_packet(from_end_point,
+                                rb->bytes().subrange_to(resp.size()), rb);
+                }
+                return;
+            }
             std::string call_id = bytes_to_string(request.call_id);
 	    //std::cout<<"\nReceived Call Id :"<<call_id<<std::flush;
             SessionMap::iterator si = sessions_.find(call_id);
@@ -3989,6 +4009,9 @@ private :
                 }
                 if (request.method == "INFO") {
                     session->reply_method(request, 200, "OK", "INFO");
+                    callback_->incoming_info(session->call_id(),
+                        std::string((const char *)request.body.begin(),
+                                    (const char *)request.body.end()));
                     return;
                 }
                 if (!session->process_request(request, owner, error)) {

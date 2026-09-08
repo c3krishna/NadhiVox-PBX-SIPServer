@@ -62,7 +62,28 @@ nav a{color:#90cdf4;margin-right:12px}
   </div>
   <label><input type="checkbox" id="a_rec"/> Record calls</label>
   <label><input type="checkbox" id="a_webrtc"/> WebRTC / WSS allowed</label>
+  <label><input type="checkbox" id="a_dnd"/> DND</label>
+  <div class="row">
+    <div><label>CFU (always)</label><input id="a_cfu" placeholder="ext or empty"/></div>
+    <div><label>CFB (busy)</label><input id="a_cfb"/></div>
+    <div><label>CFNA (no answer)</label><input id="a_cfna"/></div>
+    <div><label>CFUR (unreachable)</label><input id="a_cfur"/></div>
+  </div>
   <button onclick="createAgent()">Create agent</button>
+  <div class="row">
+    <div><label>Save forwarding for ID</label><input id="a_id" type="number" placeholder="extension_id"/></div>
+  </div>
+  <button onclick="saveAgentFwd()">Save DND / record / forwarding</button>
+  <p style="font-size:12px;color:#9aa7b8;margin-top:12px">
+    Phone star-codes (from the extension itself):
+    <code>*78</code>/<code>*79</code> DND on/off,
+    <code>*72</code>+dest/<code>*73</code> CFU,
+    <code>*90</code>+dest/<code>*91</code> CFB,
+    <code>*92</code>+dest/<code>*93</code> CFNA,
+    <code>*70</code>/<code>*71</code> always-record on/off.
+    In-call <code>*1</code> toggles recording on this call.
+    Dest can be <code>*721002</code> or <code>*72</code> then digits + <code>#</code>.
+  </p>
   <div id="a_list"></div>
 </section>
 <section id="dids">
@@ -227,7 +248,16 @@ async function createAgent(){
   await api('/api/agents',{method:'POST',body:JSON.stringify({
     tenant_id:+a_tid.value, extension:a_ext.value, sip_domain:a_dom.value,
     password:a_pw.value, outbound_cli:a_cli.value, record_calls:a_rec.checked,
-    webrtc_allowed:a_webrtc.checked})});
+    webrtc_allowed:a_webrtc.checked, dnd:a_dnd.checked,
+    cf_unconditional:a_cfu.value, cf_busy:a_cfb.value,
+    cf_no_answer:a_cfna.value, cf_unreachable:a_cfur.value})});
+  refresh();
+}
+async function saveAgentFwd(){
+  await api('/api/agents',{method:'PUT',body:JSON.stringify({
+    extension_id:+a_id.value, dnd:a_dnd.checked, record_calls:a_rec.checked,
+    cf_unconditional:a_cfu.value, cf_busy:a_cfb.value,
+    cf_no_answer:a_cfna.value, cf_unreachable:a_cfur.value})});
   refresh();
 }
 async function createDid(){

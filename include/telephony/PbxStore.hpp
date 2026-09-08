@@ -323,6 +323,56 @@ public:
         std::map<std::string, PbxVmBox>::const_iterator i = vm_boxes_.find(mailbox);
         return i == vm_boxes_.end() ? NULL : &i->second;
     }
+    void note_new_vm(const std::string &mailbox, const std::string &path) {
+        if (mailbox.empty() || path.empty()) return;
+        PbxVmBox &b = vm_boxes_[mailbox];
+        b.mailbox = mailbox;
+        b.paths.insert(b.paths.begin(), path);
+        b.message_ids.insert(b.message_ids.begin(), 0);
+        if (b.paths.size() > 20) {
+            b.paths.pop_back();
+            if (!b.message_ids.empty()) b.message_ids.pop_back();
+        }
+    }
+    void drop_vm_path(const std::string &mailbox, const std::string &path) {
+        std::map<std::string, PbxVmBox>::iterator i = vm_boxes_.find(mailbox);
+        if (i == vm_boxes_.end()) return;
+        PbxVmBox &b = i->second;
+        for (size_t k = 0; k < b.paths.size(); ++k) {
+            if (b.paths[k] != path) continue;
+            b.paths.erase(b.paths.begin() + k);
+            if (k < b.message_ids.size())
+                b.message_ids.erase(b.message_ids.begin() + k);
+            return;
+        }
+    }
+
+    bool patch_dnd(const std::string &ext, bool on) {
+        PbxExtension e;
+        if (!copy_ext(ext, e)) return false;
+        e.dnd = on;
+        commit_ext(e);
+        return true;
+    }
+    bool patch_cf(const std::string &ext, const char *which, const std::string &dest) {
+        PbxExtension e;
+        if (!copy_ext(ext, e)) return false;
+        std::string w(which ? which : "");
+        if (w == "cfu") e.cf_unconditional = dest;
+        else if (w == "cfb") e.cf_busy = dest;
+        else if (w == "cfna") e.cf_no_answer = dest;
+        else if (w == "cfur") e.cf_unreachable = dest;
+        else return false;
+        commit_ext(e);
+        return true;
+    }
+    bool patch_record(const std::string &ext, bool on) {
+        PbxExtension e;
+        if (!copy_ext(ext, e)) return false;
+        e.record_calls = on;
+        commit_ext(e);
+        return true;
+    }
     const PbxGwSettings &settings() const { return settings_; }
     const std::vector<PbxVoicebot> &voicebots() const { return bots_; }
     const std::vector<ServiceProviderConfig> &db_trunks() const { return trunks_; }
@@ -358,6 +408,18 @@ public:
              i != by_aor_.end(); ++i)
             out.push_back(i->second);
         return out;
+    }
+
+    bool copy_ext(const std::string &ext, PbxExtension &e) const {
+        std::map<std::string, PbxExtension>::const_iterator i = by_ext_.find(ext);
+        if (i == by_ext_.end()) return false;
+        e = i->second;
+        return true;
+    }
+    void commit_ext(const PbxExtension &e) {
+        by_ext_[e.extension] = e;
+        by_aor_[e.aor()] = e;
+        by_ext_tenant_[tenant_key(e.tenant_id, e.extension)] = e;
     }
 
 private:

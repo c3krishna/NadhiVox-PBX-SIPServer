@@ -65,7 +65,8 @@ struct RouteResult {
         VM_RETRIEVE,
         VOICEBOT,
         IVR,
-        QUEUE
+        QUEUE,
+        FEATURE
     };
 
     Kind kind;
@@ -81,6 +82,32 @@ struct RouteResult {
     RouteResult() : kind(NONE), extension(NULL) {}
 };
 
+inline std::string pbx_sip_unescape(const std::string &in) {
+    std::string o;
+    o.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            int h = -1, l = -1;
+            char a = in[i + 1], b = in[i + 2];
+            if (a >= '0' && a <= '9') h = a - '0';
+            else if (a >= 'A' && a <= 'F') h = a - 'A' + 10;
+            else if (a >= 'a' && a <= 'f') h = a - 'a' + 10;
+            if (b >= '0' && b <= '9') l = b - '0';
+            else if (b >= 'A' && b <= 'F') l = b - 'A' + 10;
+            else if (b >= 'a' && b <= 'f') l = b - 'a' + 10;
+            if (h >= 0 && l >= 0) {
+                o.push_back((char)((h << 4) | l));
+                i += 2;
+                continue;
+            }
+        }
+        o.push_back(in[i]);
+    }
+    while (!o.empty() && (o[o.size() - 1] == '#' || o[o.size() - 1] == ';'))
+        o.erase(o.size() - 1);
+    return o;
+}
+
 class ExtensionRouter {
 public:
     ExtensionRouter(const PbxStore &store, Registrar &registrar)
@@ -95,10 +122,30 @@ public:
         RouteResult r;
         if (called.empty()) return r;
 
-        if (called == "*97" || called == "5000") {
+        std::string user = pbx_sip_unescape(called);
+        std::string caller = pbx_sip_unescape(from);
+        if (user == "*97" || user == "97" || user == "5000") {
             r.kind = RouteResult::VM_RETRIEVE;
-            r.mailbox = from;
+            r.mailbox = caller;
             return r;
+        }
+        if (!user.empty() && user[0] == '*' && user.size() >= 3) {
+            std::string code = user.substr(0, 3);
+            std::string dest = user.size() > 3 ? user.substr(3) : std::string();
+            r.kind = RouteResult::FEATURE;
+            r.mailbox = dest;
+            if (code == "*78") r.bot_name = "dnd_on";
+            else if (code == "*79") r.bot_name = "dnd_off";
+            else if (code == "*73") r.bot_name = "cfu_off";
+            else if (code == "*91") r.bot_name = "cfb_off";
+            else if (code == "*93") r.bot_name = "cfna_off";
+            else if (code == "*72") r.bot_name = "cfu";
+            else if (code == "*90") r.bot_name = "cfb";
+            else if (code == "*92") r.bot_name = "cfna";
+            else if (code == "*70") r.bot_name = "rec_on";
+            else if (code == "*71") r.bot_name = "rec_off";
+            else r.kind = RouteResult::NONE;
+            if (r.kind == RouteResult::FEATURE) return r;
         }
 
         int tenant_id = 0;
@@ -107,16 +154,16 @@ public:
 
         // 1. Direct extension dial ------------------------------------
         const PbxExtension *e = NULL;
-        if (!domain.empty()) e = store_.find_by_aor(called + "@" + domain);
-        if (!e && tenant_id) e = store_.find_by_extension(called, tenant_id);
-        if (!e) e = store_.find_by_extension(called);
+        if (!domain.empty()) e = store_.find_by_aor(user + "@" + domain);
+        if (!e && tenant_id) e = store_.find_by_extension(user, tenant_id);
+        if (!e) e = store_.find_by_extension(user);
         if (e) return build_extension_result(*e);
 
         // 2. DID mapping ----------------------------------------------
-        const PbxDid *d = store_.find_did(called);
+        const PbxDid *d = store_.find_did(user);
         if (d) {
-            bool from_ok = d->match_from.empty() || from.empty() || d->match_from == from;
-            bool to_ok = d->match_to.empty() || d->match_to == called;
+            bool from_ok = d->match_from.empty() || caller.empty() || d->match_from == caller;
+            bool to_ok = d->match_to.empty() || d->match_to == user;
             if (from_ok && to_ok) {
             r.matched_did = d->did;
             std::string dtype = d->destination_type;
@@ -131,7 +178,7 @@ public:
             } // from_ok && to_ok
         }
 
-        const PbxVoicebot *bot = store_.find_voicebot(from, called);
+        const PbxVoicebot *bot = store_.find_voicebot(caller, user);
         if (bot) {
             r.kind = RouteResult::VOICEBOT;
             r.bot_name = bot->name;

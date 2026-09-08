@@ -218,6 +218,16 @@ struct App {
     Timer::Pointer           qualify_timer;
     unsigned int             options_cseq;
 
+    struct MwiSub {
+        std::string mailbox, call_id, from_uri, from_tag, to_tag, contact;
+        std::string ip;
+        unsigned short port;
+        unsigned cseq;
+        time_t expiry;
+        MwiSub() : port(0), cseq(1), expiry(0) {}
+    };
+    std::map<std::string, MwiSub> mwi_sub;
+
     std::map<uint64_t, std::string> ws_conn_aor;
     std::map<std::string, uint64_t> aor_ws_conn;
     unsigned short next_webrtc_port;
@@ -436,8 +446,28 @@ static bool pbx_conference_invite(const std::string &from_leg, const std::string
 static bool pbx_attended_start(const std::string &from_leg, const std::string &target);
 static bool pbx_attended_complete(const std::string &from_leg);
 static bool pbx_attended_cancel(const std::string &from_leg);
+static bool pbx_attended_from_refer(const std::string &from_leg,
+                                    const std::string &refer_to);
 static void pbx_send_mwi(const std::string &mailbox);
+static void pbx_on_vm_file(const std::string &mailbox, const std::string &path,
+                           bool added);
+static bool on_subscribe(const SIPRequest &request, const ByteRange &raw,
+                         const EndPoint &from, std::string &response_out);
+static void pbx_maybe_record(B2BPair *p, const std::string &called);
+static bool pbx_apply_feature(const std::string &ext, const std::string &action,
+                              const std::string &dest);
 static void pbx_cdr_start(B2BPair *p);
+static void pbx_maybe_record(B2BPair *p, const std::string &called) {
+    if (!p) return;
+    const sipgw::PbxExtension *callee = app.store.find_by_extension(called);
+    const sipgw::PbxExtension *caller = app.store.find_by_extension(p->caller);
+    if (!(callee && callee->record_calls) && !(caller && caller->record_calls))
+        return;
+    int tid = 1;
+    if (callee) tid = callee->tenant_id;
+    else if (caller) tid = caller->tenant_id;
+    app.media.start_recording(p->inbound_id, tid, p->caller, called);
+}
 static void pbx_cdr_end(const std::string &call_id, const char *disp);
 static void pbx_webhook_enqueue(const char *ev,
                                 const std::string &call_id,
@@ -648,11 +678,85 @@ static bool pbx_apply_ivr_dest(B2BPair *p, const std::string &dtype,
     return pbx_dial_target(p, dest);
 }
 
+static bool pbx_apply_feature(const std::string &ext, const std::string &action,
+                             const std::string &dest) {
+    if (ext.empty() || action.empty()) return false;
+    bool ok = false;
+    if (action == "dnd_on") ok = app.store.patch_dnd(ext, true);
+    else if (action == "dnd_off") ok = app.store.patch_dnd(ext, false);
+    else if (action == "rec_on") ok = app.store.patch_record(ext, true);
+    else if (action == "rec_off") ok = app.store.patch_record(ext, false);
+    else if (action == "cfu_off") ok = app.store.patch_cf(ext, "cfu", "");
+    else if (action == "cfb_off") ok = app.store.patch_cf(ext, "cfb", "");
+    else if (action == "cfna_off") ok = app.store.patch_cf(ext, "cfna", "");
+    else if (action == "cfu" || action == "cfb" || action == "cfna")
+        ok = app.store.patch_cf(ext, action.c_str(), dest);
+    if (!ok) return false;
+    std::cout << "\n[FEATURE] " << ext << " " << action;
+    if (!dest.empty()) std::cout << " dest=" << dest;
+    std::cout << std::flush;
+    if (!app.db) return true;
+    std::string e = app.db->quote(ext);
+    std::string d = app.db->quote(dest);
+    char sql[1024];
+    sql[0] = 0;
+    if (action == "dnd_on")
+        snprintf(sql, sizeof(sql),
+            "UPDATE pbx_extension SET dnd = TRUE WHERE extension = %s", e.c_str());
+    else if (action == "dnd_off")
+        snprintf(sql, sizeof(sql),
+            "UPDATE pbx_extension SET dnd = FALSE WHERE extension = %s", e.c_str());
+    else if (action == "rec_on")
+        snprintf(sql, sizeof(sql),
+            "UPDATE pbx_extension SET record_calls = TRUE WHERE extension = %s",
+            e.c_str());
+    else if (action == "rec_off")
+        snprintf(sql, sizeof(sql),
+            "UPDATE pbx_extension SET record_calls = FALSE WHERE extension = %s",
+            e.c_str());
+    else if (action == "cfu_off")
+        snprintf(sql, sizeof(sql),
+            "UPDATE pbx_extension SET cf_unconditional = '' WHERE extension = %s",
+            e.c_str());
+    else if (action == "cfb_off")
+        snprintf(sql, sizeof(sql),
+            "UPDATE pbx_extension SET cf_busy = '' WHERE extension = %s", e.c_str());
+    else if (action == "cfna_off")
+        snprintf(sql, sizeof(sql),
+            "UPDATE pbx_extension SET cf_no_answer = '' WHERE extension = %s",
+            e.c_str());
+    else if (action == "cfu")
+        snprintf(sql, sizeof(sql),
+            "UPDATE pbx_extension SET cf_unconditional = %s WHERE extension = %s",
+            d.c_str(), e.c_str());
+    else if (action == "cfb")
+        snprintf(sql, sizeof(sql),
+            "UPDATE pbx_extension SET cf_busy = %s WHERE extension = %s",
+            d.c_str(), e.c_str());
+    else if (action == "cfna")
+        snprintf(sql, sizeof(sql),
+            "UPDATE pbx_extension SET cf_no_answer = %s WHERE extension = %s",
+            d.c_str(), e.c_str());
+    if (sql[0]) app.db->exec_async(sql);
+    return true;
+}
+
 static void on_media_app_done(const std::string &call_id,
                               const std::string &action,
                               const std::string &target) {
     if (action == "hangup") {
         if (app.agent) app.agent->end_call(call_id);
+        return;
+    }
+    if (action == "cfu" || action == "cfb" || action == "cfna") {
+        std::map<std::string, B2BPair*>::iterator fit = app.b2b_by_id.find(call_id);
+        if (fit == app.b2b_by_id.end()) return;
+        B2BPair *fp = fit->second;
+        if (!pbx_apply_feature(fp->caller, action, target)) {
+            if (app.agent) app.agent->end_call(call_id);
+            return;
+        }
+        app.media.start_feature(call_id, fp->caller, action, target, false);
         return;
     }
     std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(call_id);
@@ -769,7 +873,25 @@ static std::string refer_to_user(const std::string &h) {
     size_t at = s.find('@');
     if (at != std::string::npos) s = s.substr(0, at);
     while (!s.empty() && (s[0] == ' ' || s[0] == '\t')) s.erase(0, 1);
+    return sipgw::pbx_sip_unescape(s);
+}
+
+static std::string refer_replaces_cid(const std::string &h) {
+    std::string s = sipgw::pbx_sip_unescape(h);
+    size_t p = s.find("Replaces=");
+    if (p == std::string::npos) p = s.find("replaces=");
+    if (p == std::string::npos) return "";
+    s = s.substr(p + 9);
+    size_t e = s.find_first_of(">& \t,");
+    if (e != std::string::npos) s = s.substr(0, e);
+    size_t sc = s.find(';');
+    if (sc != std::string::npos) s = s.substr(0, sc);
     return s;
+}
+
+static B2BPair *pbx_pair(const std::string &id) {
+    std::map<std::string, B2BPair*>::iterator it = app.b2b_by_id.find(id);
+    return it == app.b2b_by_id.end() ? NULL : it->second;
 }
 
 static bool pbx_blind_transfer(const std::string &from_leg, const std::string &target) {
@@ -900,39 +1022,140 @@ static bool pbx_attended_cancel(const std::string &from_leg) {
     return true;
 }
 
+static bool pbx_attended_from_refer(const std::string &from_leg,
+                                    const std::string &refer_to) {
+    std::string repl = refer_replaces_cid(refer_to);
+    if (repl.empty()) return false;
+    B2BPair *p = pbx_pair(from_leg);
+    if (!p) return false;
+    if (!p->consult_id.empty() &&
+        (repl == p->consult_id || from_leg == p->consult_from ||
+         repl == p->inbound_id || repl == p->outbound_id))
+        return pbx_attended_complete(from_leg);
+
+    B2BPair *q = pbx_pair(repl);
+    if (!q) {
+        if (!p->consult_id.empty()) return pbx_attended_complete(from_leg);
+        return false;
+    }
+    if (q == p) {
+        if (!p->consult_id.empty()) return pbx_attended_complete(from_leg);
+        return false;
+    }
+
+    std::string held = pbx_other_leg(p, from_leg);
+    std::string xfer_consult = (q->outbound_id == repl) ? q->outbound_id
+                                                       : q->inbound_id;
+    std::string target = (xfer_consult == q->inbound_id) ? q->outbound_id
+                                                        : q->inbound_id;
+    if (held.empty() || target.empty() || held == target) return false;
+
+    app.media.stop_app(held);
+    app.media.stop_app(from_leg);
+    app.media.stop_app(xfer_consult);
+    app.b2b_by_id.erase(q->inbound_id);
+    if (!q->outbound_id.empty()) app.b2b_by_id.erase(q->outbound_id);
+    app.b2b_peer.erase(q->inbound_id);
+    if (!q->outbound_id.empty()) app.b2b_peer.erase(q->outbound_id);
+    app.b2b_by_id.erase(from_leg);
+    app.b2b_peer.erase(from_leg);
+    p->consult_id.clear();
+    p->consult_from.clear();
+    p->inbound_id = held;
+    p->outbound_id = target;
+    app.b2b_by_id[held] = p;
+    app.b2b_by_id[target] = p;
+    app.b2b_peer[held] = target;
+    app.b2b_peer[target] = held;
+    pbx_restore_hairpin(p);
+    if (app.agent) {
+        app.agent->end_call(from_leg);
+        if (xfer_consult != from_leg) app.agent->end_call(xfer_consult);
+    }
+    delete q;
+    std::cout << "\n[XFER] attended REFER Replaces " << held << " <-> "
+              << target << std::flush;
+    return true;
+}
+
+static void pbx_on_vm_file(const std::string &mailbox, const std::string &path,
+                           bool added) {
+    if (mailbox.empty() || path.empty()) return;
+    if (added) app.store.note_new_vm(mailbox, path);
+    else app.store.drop_vm_path(mailbox, path);
+}
+
+static std::string pbx_mwi_body(const std::string &mailbox, const std::string &domain) {
+    const sipgw::PbxVmBox *box = app.store.find_vm_box(mailbox);
+    int neu = box ? (int)box->paths.size() : 0;
+    std::ostringstream body;
+    body << "Messages-Waiting: " << (neu > 0 ? "yes" : "no") << "\r\n"
+         << "Message-Account: sip:" << mailbox << "@" << domain << "\r\n"
+         << "Voice-Message: " << neu << "/0\r\n";
+    return body.str();
+}
+
 static void pbx_send_mwi(const std::string &mailbox) {
     if (mailbox.empty() || !app.agent || !app.router) return;
     const sipgw::PbxExtension *e = app.store.find_by_extension(mailbox);
     if (!e) return;
-    const sipgw::PbxVmBox *box = app.store.find_vm_box(mailbox);
-    int neu = box && !box->paths.empty() ? (int)box->paths.size() : 1;
     std::string host = app.cfg.local_sip_ip;
     std::string domain = e->sip_domain.empty() ? std::string("worktual.tech") : e->sip_domain;
-    std::vector<sipgw::ContactTarget> t = app.router->contacts_for(*e);
-    for (size_t i = 0; i < t.size(); ++i) {
-        if (t[i].is_webrtc()) continue;
+    std::string b = pbx_mwi_body(mailbox, domain);
+    time_t now = time(NULL);
+    bool via_sub = false;
+    for (std::map<std::string, App::MwiSub>::iterator it = app.mwi_sub.begin();
+         it != app.mwi_sub.end(); ) {
+        if (it->second.expiry && it->second.expiry < now) {
+            app.mwi_sub.erase(it++);
+            continue;
+        }
+        if (it->second.mailbox != mailbox) { ++it; continue; }
+        App::MwiSub &s = it->second;
+        unsigned left = s.expiry > now ? (unsigned)(s.expiry - now) : 0;
         IPAddress ip;
-        if (!resolve_host(t[i].host, ip)) continue;
-        std::ostringstream body;
-        body << "Messages-Waiting: yes\r\n"
-             << "Message-Account: sip:" << mailbox << "@" << domain << "\r\n"
-             << "Voice-Message: " << neu << "/0\r\n";
-        std::string b = body.str();
+        if (!IPAddress::parse_string(s.ip, ip)) { ++it; continue; }
+        std::string ruri = s.contact.empty() ? ("sip:" + mailbox + "@" + s.ip) : s.contact;
         std::ostringstream os;
-        os << "NOTIFY " << t[i].uri() << " SIP/2.0\r\n"
+        os << "NOTIFY " << ruri << " SIP/2.0\r\n"
            << "Via: SIP/2.0/UDP " << host << ":" << app.cfg.local_sip_port
            << ";branch=z9hG4bK" << make_tag() << ";rport\r\n"
            << "Max-Forwards: 70\r\n"
-           << "From: <sip:" << mailbox << "@" << domain << ">;tag=" << make_tag() << "\r\n"
-           << "To: <" << t[i].uri() << ">\r\n"
-           << "Call-ID: mwi-" << make_tag() << "@" << host << "\r\n"
-           << "CSeq: " << app.options_cseq++ << " NOTIFY\r\n"
+           << "From: <sip:" << mailbox << "@" << domain << ">;tag=" << s.to_tag << "\r\n"
+           << "To: " << s.from_uri << ";tag=" << s.from_tag << "\r\n"
+           << "Call-ID: " << s.call_id << "\r\n"
+           << "CSeq: " << s.cseq++ << " NOTIFY\r\n"
            << "Contact: <sip:sipgw@" << host << ":" << app.cfg.local_sip_port << ">\r\n"
            << "Event: message-summary\r\n"
-           << "Subscription-State: terminated;reason=noresource\r\n"
+           << "Subscription-State: active;expires=" << left << "\r\n"
            << "Content-Type: application/simple-message-summary\r\n"
            << "Content-Length: " << b.size() << "\r\n\r\n" << b;
-        app.agent->send_raw(EndPoint(ip, t[i].port), os.str());
+        app.agent->send_raw(EndPoint(ip, s.port), os.str());
+        via_sub = true;
+        ++it;
+    }
+    if (!via_sub) {
+        std::vector<sipgw::ContactTarget> t = app.router->contacts_for(*e);
+        for (size_t i = 0; i < t.size(); ++i) {
+            if (t[i].is_webrtc()) continue;
+            IPAddress ip;
+            if (!resolve_host(t[i].host, ip)) continue;
+            std::ostringstream os;
+            os << "NOTIFY " << t[i].uri() << " SIP/2.0\r\n"
+               << "Via: SIP/2.0/UDP " << host << ":" << app.cfg.local_sip_port
+               << ";branch=z9hG4bK" << make_tag() << ";rport\r\n"
+               << "Max-Forwards: 70\r\n"
+               << "From: <sip:" << mailbox << "@" << domain << ">;tag=" << make_tag() << "\r\n"
+               << "To: <" << t[i].uri() << ">\r\n"
+               << "Call-ID: mwi-" << make_tag() << "@" << host << "\r\n"
+               << "CSeq: " << app.options_cseq++ << " NOTIFY\r\n"
+               << "Contact: <sip:sipgw@" << host << ":" << app.cfg.local_sip_port << ">\r\n"
+               << "Event: message-summary\r\n"
+               << "Subscription-State: active;expires=3600\r\n"
+               << "Content-Type: application/simple-message-summary\r\n"
+               << "Content-Length: " << b.size() << "\r\n\r\n" << b;
+            app.agent->send_raw(EndPoint(ip, t[i].port), os.str());
+        }
     }
     std::cout << "\n[MWI] NOTIFY mailbox=" << mailbox << std::flush;
 }
@@ -1009,8 +1232,24 @@ static void pbx_on_feature_dtmf(const std::string &call_id, char digit) {
     B2BPair *p = it->second;
     if (!p->answered) return;
     if (app.media.in_conference(call_id)) return;
+    if (app.media.in_collect_app(call_id)) return;
     if (digit == '*') { p->dtmf_feat = 1; p->dtmf_buf.clear(); return; }
     if (p->dtmf_feat == 1) {
+        if (digit == '1') {
+            p->dtmf_feat = 0;
+            if (app.media.is_recording(p->inbound_id)) {
+                app.media.stop_recording(p->inbound_id);
+                std::cout << "\n[FEATURE] rec off " << p->inbound_id << std::flush;
+            } else {
+                const sipgw::PbxExtension *ce =
+                    app.store.find_by_extension(p->caller);
+                int tid = ce ? ce->tenant_id : 1;
+                app.media.start_recording(p->inbound_id, tid, p->caller,
+                                           p->original_called);
+                std::cout << "\n[FEATURE] rec on " << p->inbound_id << std::flush;
+            }
+            return;
+        }
         if (digit == '2') { p->dtmf_feat = 2; p->dtmf_buf.clear(); return; }
         if (digit == '3') { p->dtmf_feat = 3; p->dtmf_buf.clear(); return; }
         if (digit == '4') { p->dtmf_feat = 4; p->dtmf_buf.clear(); return; }
@@ -1283,9 +1522,7 @@ public:
                     p->visited.push_back(user);
                     app.b2b_by_id[call_id] = p;
                     pbx_cdr_start(p);
-                    if (rr.extension && rr.extension->record_calls)
-                        app.media.start_recording(call_id, rr.extension->tenant_id,
-                                                  caller, user);
+                    pbx_maybe_record(p, user);
 
                     if (!pbx_dial_target(p, user)) {
                         b2b_unlink(call_id);
@@ -1414,6 +1651,34 @@ public:
                     br_str(remote_uri.user), user);
                 return;
             }
+            else if (rr.kind == sipgw::RouteResult::FEATURE) {
+                const sipgw::PbxExtension *caller_ext =
+                    app.router->identify_caller(br_str(remote_uri.user),
+                                                br_str(remote_uri.host));
+                if (!caller_ext) {
+                    agent->end_call(call_id);
+                    return;
+                }
+                std::string ext = caller_ext->extension;
+                std::string action = rr.bot_name;
+                std::string dest = rr.mailbox;
+                bool needs_dest = dest.empty() &&
+                    (action == "cfu" || action == "cfb" || action == "cfna");
+                B2BPair *p = new B2BPair();
+                p->inbound_id = call_id;
+                p->caller = ext;
+                p->original_called = user;
+                p->answered = true;
+                app.b2b_by_id[call_id] = p;
+                if (!needs_dest && !pbx_apply_feature(ext, action, dest)) {
+                    b2b_unlink(call_id);
+                    agent->end_call(call_id);
+                    return;
+                }
+                app.media.start_feature(call_id, ext, action, dest, true);
+                pbx_cdr_start(p);
+                return;
+            }
 
             // Registered extension dialling a PSTN / external number:
             // identify the caller and send the call out a SIP trunk.
@@ -1431,9 +1696,7 @@ public:
                 p->original_called = user;
                 app.b2b_by_id[call_id] = p;
                 pbx_cdr_start(p);
-                if (caller_ext->record_calls)
-                    app.media.start_recording(call_id, caller_ext->tenant_id,
-                                              cli, user);
+                pbx_maybe_record(p, user);
                 if (!pbx_dial_target(p, user)) {
                     b2b_unlink(call_id);
                     agent->end_call(call_id);
@@ -1500,9 +1763,29 @@ public:
                                 const std::string &refer_to) {
         std::string dest = refer_to_user(refer_to);
         std::cout << "\n[XFER] REFER on " << call_id << " dest=" << dest
-                  << std::flush;
-        if (!pbx_blind_transfer(call_id, dest))
+                  << " replaces=" << refer_replaces_cid(refer_to) << std::flush;
+        if (pbx_attended_from_refer(call_id, refer_to)) return;
+        if (!dest.empty() && !pbx_blind_transfer(call_id, dest))
             std::cerr << "\n[XFER] transfer failed" << std::flush;
+    }
+
+    virtual void incoming_info(const std::string &call_id,
+                               const std::string &body) {
+        char digit = 0;
+        size_t p = body.find("Signal=");
+        if (p == std::string::npos) p = body.find("signal=");
+        if (p != std::string::npos) {
+            p += 7;
+            while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) ++p;
+            if (p < body.size()) digit = body[p];
+        }
+        if (!digit) return;
+        if (!((digit >= '0' && digit <= '9') || digit == '*' || digit == '#'))
+            return;
+        if (app.media.in_collect_app(call_id))
+            app.media.inject_digit(call_id, digit);
+        else
+            pbx_on_feature_dtmf(call_id, digit);
     }
 
     virtual void proceeding_status(const std::string &call_id, uint32_t code) {
@@ -1714,6 +1997,66 @@ static bool on_register(const SIPRequest &request, const ByteRange &raw,
         from.ip_address().to_string(), from.port(), "UDP");
     std::cout << "\n[REGISTRAR] " << from << " -> " << r.code << std::flush;
     response_out = r.response;
+    return true;
+}
+
+static bool on_subscribe(const SIPRequest &request, const ByteRange &raw,
+                         const EndPoint &from, std::string &response_out) {
+    std::string raw_msg = misc::bytes_to_string(raw);
+    std::string event = sipgw::raw_header_value(raw_msg, "Event");
+    for (size_t i = 0; i < event.size(); ++i)
+        event[i] = (char)tolower(event[i]);
+    if (event.find("message-summary") == std::string::npos) {
+        response_out = build_sip_response(request, 489, "Bad Event",
+            "Allow-Events: message-summary\r\n", "", make_tag());
+        return true;
+    }
+    std::string expires_h = sipgw::raw_header_value(raw_msg, "Expires");
+    int expires = expires_h.empty() ? 3600 : atoi(expires_h.c_str());
+    if (expires < 0) expires = 0;
+    if (expires > 86400) expires = 86400;
+    std::string mailbox = sipgw::pbx_sip_unescape(br_str(request.tagged_to.uri.user));
+    if (mailbox == "*97" || mailbox == "5000" || mailbox == "97")
+        mailbox = sipgw::pbx_sip_unescape(br_str(request.tagged_from.uri.user));
+    std::string cid = br_str(request.call_id);
+    std::string to_tag = make_tag();
+    if (expires == 0) {
+        app.mwi_sub.erase(cid);
+        response_out = build_sip_response(request, 200, "OK",
+            "Expires: 0\r\nAllow-Events: message-summary\r\n", "", to_tag);
+        return true;
+    }
+    App::MwiSub s;
+    s.mailbox = mailbox;
+    s.call_id = cid;
+    {
+        std::ostringstream fu;
+        fu << "<";
+        request.tagged_from.uri.write_without_display_name(fu);
+        fu << ">";
+        s.from_uri = fu.str();
+    }
+    s.from_tag = br_str(request.tagged_from.tag);
+    s.to_tag = to_tag;
+    s.contact = sipgw::raw_header_value(raw_msg, "Contact");
+    size_t a = s.contact.find('<'), b = s.contact.find('>');
+    if (a != std::string::npos && b != std::string::npos && b > a)
+        s.contact = s.contact.substr(a + 1, b - a - 1);
+    s.ip = from.ip_address().to_string();
+    s.port = from.port();
+    s.cseq = 1;
+    s.expiry = time(NULL) + expires;
+    app.mwi_sub[cid] = s;
+    char extra[256];
+    snprintf(extra, sizeof(extra),
+             "Expires: %d\r\nAllow-Events: message-summary\r\n"
+             "Contact: <sip:sipgw@%s:%u>\r\n",
+             expires, app.cfg.local_sip_ip.c_str(),
+             (unsigned)app.cfg.local_sip_port);
+    response_out = build_sip_response(request, 200, "OK", extra, "", to_tag);
+    std::cout << "\n[MWI] SUBSCRIBE mailbox=" << mailbox
+              << " expires=" << expires << std::flush;
+    pbx_send_mwi(mailbox);
     return true;
 }
 
@@ -2020,6 +2363,11 @@ static void pbx_qualify_tick() {
 static void on_rtp_tap(const std::string &call_id, int direction,
                        const uint8_t *payload, size_t len, uint8_t pt) {
     app.media.on_rtp(call_id, direction, payload, len, pt);
+    if (direction == 0) {
+        std::map<std::string, std::string>::iterator pit = app.b2b_peer.find(call_id);
+        if (pit != app.b2b_peer.end())
+            app.media.on_rtp(pit->second, 1, payload, len, pt);
+    }
     if (app.media.has_app(call_id)) return;
     char digit = 0;
     if (app.media.dtmf_digit(call_id, pt, payload, len, digit))
@@ -2161,12 +2509,14 @@ int main(int argc, char *argv[]) {
     local_ip = app.cfg.local_sip_ip;
     g_callback.agent = app.agent;
     app.agent->set_register_handler(&on_register);
+    app.agent->set_subscribe_handler(&on_subscribe);
     app.agent->set_register_outcome_handler(&on_register_outcome);
     app.agent->set_rtp_tap(&on_rtp_tap);
     app.media.init(app.io, app.agent.get(), app.db,
                    app.cfg.rtp_record_dir, app.cfg.media_dir);
     app.media.set_bot_done_handler(&on_media_app_done);
     app.media.set_mwi_handler(&pbx_send_mwi);
+    app.media.set_vm_file_handler(&pbx_on_vm_file);
     if (!app.cfg.providers.empty())
         sipgw::apply_trunk_globals(app.cfg.providers[0], app.cfg.sip_gw_type);
 
