@@ -75,7 +75,7 @@ uint32_t seq_value=10000;
 int SIP_GW_TYPE=0;
 bool SIP_AGENT_DEBUG = false;
 bool SIP_LOG_ENABLED = true;
-std::string SIP_CODEC_PREFS = "PCMA,PCMU";
+std::string SIP_CODEC_PREFS = "PCMA,PCMU,G722";
 typedef void (*RtpTapFn)(const std::string &call_id, int direction,
                          const uint8_t *payload, size_t len, uint8_t pt);
 RtpTapFn g_rtp_tap = NULL;
@@ -504,6 +504,8 @@ public :
 	begin_receive_rtp_remote();
 		return true;
 	}
+
+    int negotiated_pt() const { return answer_pt_; }
 
     // Play RTP toward the peer (caller) from a local media app (VM / bot).
     void inject_peer_rtp(const SharedBuffer::Pointer &buffer, size_t n) {
@@ -1788,11 +1790,18 @@ private :
             return false;
         offer_pcmu_ = sdp_data.is_pcmu_supported;
         offer_pcma_ = sdp_data.is_pcma_supported;
-        // Answer with a codec the UAC actually offered. X-Lite often offers
-        // PCMU and not PCMA; answering 8/PCMA makes it drop the 200 without ACK.
-        if (offer_pcma_) answer_pt_ = 8;
+        // Prefer G.722 (PT 9, 16 kHz HD) when the UAC offered it. G.711
+        // remains the default answer when the offer is narrowband-only.
+        if (sdp_data.is_g722_supported && SIPWriter::pref_has("g722"))
+            answer_pt_ = 9;
+        else if (offer_pcma_) answer_pt_ = 8;
         else if (offer_pcmu_) answer_pt_ = 0;
         else answer_pt_ = Default_RTP_Payload;
+        if (sdp_data.is_amr_supported || sdp_data.is_amrwb_supported)
+            std::cout << "\n[CODEC] AMR offered (not selected; G.722/G.711 only)"
+                      << std::flush;
+        if (answer_pt_ == 9)
+            std::cout << "\n[CODEC] answer PT 9 G.722 (HD)" << std::flush;
 	if(SIP_GW_TYPE == SHARING_GW)
 	{
 	        remote_rtp_end_point_ = EndPoint(
@@ -3508,6 +3517,12 @@ public :
         if (si == sessions_.end()) return false;
         si->second->inject_peer_rtp(buffer, n);
         return true;
+    }
+
+    int negotiated_pt(const std::string &call_id) {
+        SessionMap::iterator si = sessions_.find(call_id);
+        if (si == sessions_.end()) return 8;
+        return si->second->negotiated_pt();
     }
 
 private :

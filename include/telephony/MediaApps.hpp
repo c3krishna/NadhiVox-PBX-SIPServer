@@ -73,6 +73,8 @@ public:
 
     void on_rtp(const std::string &call_id, int direction,
                 const uint8_t *payload, size_t len, uint8_t pt) {
+        if (pt == 0 || pt == 8 || pt == 9)
+            rtp_pt_[call_id] = pt;
         std::map<std::string, Rec>::iterator it = recs_.find(call_id);
         if (it != recs_.end() && it->second.active && payload && len) {
             int16_t pcm[640];
@@ -95,11 +97,22 @@ public:
             if (n > 0) la->second.wav.write_mono_s16(pcm, n);
         }
         if (la != apps_.end() && la->second.mode == LocalApp::BOT_LISTEN && payload && len) {
-            int16_t pcm[640];
-            int n = Transcoder::payload_to_pcm8k(pt, payload, (int)len, pcm, 640, g722_);
-            if (n > 0) {
-                la->second.pcm.insert(la->second.pcm.end(), pcm, pcm + n);
-                la->second.listen_samples += n;
+            if (pt == 9) {
+                int16_t pcm16[640];
+                int n = g722_.decode(payload, (int)len, pcm16, 640);
+                if (n > 0) {
+                    la->second.wav_rate = 16000;
+                    la->second.pcm.insert(la->second.pcm.end(), pcm16, pcm16 + n);
+                    la->second.listen_samples += n;
+                }
+            } else {
+                int16_t pcm[640];
+                int n = Transcoder::payload_to_pcm8k(pt, payload, (int)len, pcm, 640, g722_);
+                if (n > 0) {
+                    la->second.wav_rate = 8000;
+                    la->second.pcm.insert(la->second.pcm.end(), pcm, pcm + n);
+                    la->second.listen_samples += n;
+                }
             }
         }
         if (la != apps_.end() && (la->second.mode == LocalApp::IVR_COLLECT ||
@@ -200,6 +213,11 @@ public:
         a.max_ticks = file_ok(a.play_path) ? 400 : 50;
         apps_.erase(call_id);
         apps_[call_id] = a;
+        if (agent_) {
+            int npt = agent_->negotiated_pt(call_id);
+            if (npt == 0 || npt == 8 || npt == 9)
+                rtp_pt_[call_id] = (uint8_t)npt;
+        }
         if (file_ok(apps_[call_id].play_path))
             apps_[call_id].play.open(apps_[call_id].play_path);
         if (agent_ && answer) agent_->accept_call(call_id, EndPoint());
@@ -337,6 +355,7 @@ public:
         stop_conference(call_id);
         apps_.erase(call_id);
         dtmf_.erase(call_id);
+        rtp_pt_.erase(call_id);
     }
 
     void set_bot_done_handler(const BotDoneHandler &h) { bot_done_ = h; }
@@ -379,13 +398,14 @@ private:
         std::string play_path, reply_path, pin, pin_buf;
         std::vector<std::string> vm_paths;
         std::vector<long> vm_ids;
-        int vm_idx, pin_tries, last_digit_tick;
+        int vm_idx, pin_tries, last_digit_tick, wav_rate;
         WavWriter wav;
         WavPlay play;
         std::vector<int16_t> pcm;
         LocalApp() : mode(NONE), tenant_id(0), ticks(0), max_ticks(0),
                      listen_samples(0), dtmf_event(255), dtmf_fired(false),
-                     loop_play(false), vm_idx(0), pin_tries(0), last_digit_tick(-50) {}
+                     loop_play(false), vm_idx(0), pin_tries(0), last_digit_tick(-50),
+                     wav_rate(8000) {}
     };
     struct ConfLeg {
         std::string call_id;
@@ -605,17 +625,23 @@ private:
 
     bool play_wav_frame(const std::string &call_id, LocalApp &a) {
         if (!a.play.is_open()) return false;
-        int16_t pcm[160];
-        int n = a.play.read_mono_s16(pcm, 160);
+        int src_rate = a.play.rate() > 0 ? a.play.rate() : 8000;
+        uint8_t pt = session_pt(call_id);
+        int want = 160;
+        if (src_rate >= 16000)
+            want = 320;
+        else if (pt == 9)
+            want = 160;
+        int16_t pcm[640];
+        int n = a.play.read_mono_s16(pcm, want);
         if (n <= 0) {
             if (a.loop_play && !a.play_path.empty()) {
                 a.play.rewind_data();
-                n = a.play.read_mono_s16(pcm, 160);
+                n = a.play.read_mono_s16(pcm, want);
             }
             if (n <= 0) return false;
         }
-        for (int i = n; i < 160; ++i) pcm[i] = 0;
-        inject_alaw_pcm(call_id, pcm, 160);
+        inject_pcm_frame(call_id, pcm, n, src_rate);
         return true;
     }
 
@@ -625,7 +651,8 @@ private:
         a.reply_path = media_dir_ + "/bot-" + sid + "-out.wav";
         unlink(a.reply_path.c_str());
         WavWriter w;
-        if (w.open(a.path, 8000, 1) && !a.pcm.empty())
+        int rate = a.wav_rate > 0 ? a.wav_rate : 8000;
+        if (w.open(a.path, rate, 1) && !a.pcm.empty())
             w.write_mono_s16(&a.pcm[0], (int)a.pcm.size());
         w.close();
         if (!db_) return;
@@ -640,23 +667,88 @@ private:
         db_->exec_async(sql);
     }
 
+    uint8_t session_pt(const std::string &call_id) {
+        std::map<std::string, uint8_t>::iterator ip = rtp_pt_.find(call_id);
+        if (ip != rtp_pt_.end()) return ip->second;
+        if (agent_) {
+            int npt = agent_->negotiated_pt(call_id);
+            if (npt == 0 || npt == 8 || npt == 9) {
+                rtp_pt_[call_id] = (uint8_t)npt;
+                return (uint8_t)npt;
+            }
+        }
+        return 8;
+    }
+
     void inject_alaw_pcm(const std::string &call_id, const int16_t *pcm, int n) {
+        inject_pcm_frame(call_id, pcm, n, 8000);
+    }
+
+    void inject_pcm_frame(const std::string &call_id, const int16_t *pcm, int n, int src_rate) {
         if (!agent_ || !pcm || n <= 0) return;
-        if (n > 160) n = 160;
-        uint8_t payload[160];
-        for (int i = 0; i < n; ++i)
-            payload[i] = telephony::G711Codec::linear_to_alaw(pcm[i]);
-        SharedBuffer::Pointer buf = new SharedBuffer(12 + (size_t)n);
+        uint8_t pt = session_pt(call_id);
+        uint8_t payload[320];
+        int pn = 0;
+        uint32_t ts_inc = 160;
+        if (pt == 9) {
+            int16_t pcm16[640];
+            const int16_t *enc = pcm;
+            int ns = n;
+            if (src_rate >= 16000) {
+                if (ns > 320) ns = 320;
+                if (ns & 1) ns -= 1;
+                enc = pcm;
+            } else {
+                if (n > 160) n = 160;
+                telephony::G722Codec::upsample_8k_to_16k(pcm, n, pcm16);
+                enc = pcm16;
+                ns = n * 2;
+            }
+            if (ns < 2) return;
+            pn = g722_.encode(enc, ns, payload, 320);
+            ts_inc = (uint32_t)(ns / 2); // RFC 3551: G.722 RTP clock is 8 kHz
+        } else if (pt == 0) {
+            int16_t pcm8[160];
+            const int16_t *src = pcm;
+            int n8 = n;
+            if (src_rate >= 16000) {
+                telephony::G722Codec::downsample_16k_to_8k(pcm, n, pcm8);
+                n8 = n / 2;
+                src = pcm8;
+            }
+            if (n8 > 160) n8 = 160;
+            for (int i = 0; i < n8; ++i)
+                payload[i] = telephony::G711Codec::linear_to_ulaw(src[i]);
+            pn = n8;
+            ts_inc = (uint32_t)n8;
+        } else {
+            int16_t pcm8[160];
+            const int16_t *src = pcm;
+            int n8 = n;
+            if (src_rate >= 16000) {
+                telephony::G722Codec::downsample_16k_to_8k(pcm, n, pcm8);
+                n8 = n / 2;
+                src = pcm8;
+            }
+            if (n8 > 160) n8 = 160;
+            for (int i = 0; i < n8; ++i)
+                payload[i] = telephony::G711Codec::linear_to_alaw(src[i]);
+            pn = n8;
+            pt = 8;
+            ts_inc = (uint32_t)n8;
+        }
+        if (pn <= 0) return;
+        SharedBuffer::Pointer buf = new SharedBuffer(12 + (size_t)pn);
         uint8_t *p = buf->bytes().begin();
-        p[0] = 0x80; p[1] = 8;
+        p[0] = 0x80; p[1] = pt;
         uint16_t seq = htons_u16(seq_++);
         memcpy(p + 2, &seq, 2);
-        uint32_t ts = hton_u32(ts_); ts_ += (uint32_t)n;
+        uint32_t ts = hton_u32(ts_); ts_ += ts_inc;
         memcpy(p + 4, &ts, 4);
         uint32_t ssrc = hton_u32(ssrc_);
         memcpy(p + 8, &ssrc, 4);
-        memcpy(p + 12, payload, (size_t)n);
-        agent_->inject_peer_rtp(call_id, buf, 12 + (size_t)n);
+        memcpy(p + 12, payload, (size_t)pn);
+        agent_->inject_peer_rtp(call_id, buf, 12 + (size_t)pn);
     }
 
     void play_tone_frame(const std::string &call_id, double freq) {
@@ -851,6 +943,7 @@ private:
     std::map<std::string, Rec> recs_;
     std::map<std::string, LocalApp> apps_;
     std::map<std::string, MediaDtmfEdge> dtmf_;
+    std::map<std::string, uint8_t> rtp_pt_;
     std::map<uint32_t, ConfRoom> confs_;
     std::map<std::string, uint32_t> conf_index_;
     telephony::G722Codec g722_;

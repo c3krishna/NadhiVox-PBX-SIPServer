@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import time
+import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import miniai_client
@@ -142,8 +143,15 @@ def process_bot_turns(cur, cfg):
             reply_text = miniai_client.llm_complete(cfg["llm"], prompt, cfg["model"])
         if not reply_text:
             reply_text = "Sorry, I did not catch that. Goodbye."
+        tts_rate = 8000
+        try:
+            with wave.open(audio, "rb") as wf:
+                tts_rate = 16000 if wf.getframerate() >= 16000 else 8000
+        except Exception:
+            tts_rate = 8000
         wav = miniai_client.tts_synthesize(
-            cfg["tts"], reply_text, "bot-" + row["call_id"], cfg["voice"])
+            cfg["tts"], reply_text, "bot-" + row["call_id"], cfg["voice"],
+            sample_rate=tts_rate)
         ok = write_wav(reply, wav)
         cur.execute(
             "UPDATE pbx_bot_turn SET transcript=%s, reply_text=%s, reply_path=%s, "

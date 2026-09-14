@@ -1,5 +1,7 @@
 #include <util/Numerals.hpp>
 #include <misc/Helpers.hpp>
+#include <string>
+#include <cctype>
 
 #include "telephony/SDPData.hpp"
 
@@ -81,6 +83,10 @@ bool parse_sdp_media_parameter_part(
             sdp_data.is_pcmu_supported = true;
         else if (value == 8)
             sdp_data.is_pcma_supported = true;
+        else if (value == 9)
+            sdp_data.is_g722_supported = true;
+        else if (value == 111)
+            sdp_data.is_opus_supported = true;
         return true;
     }
 }
@@ -148,6 +154,10 @@ bool parse_sdp_data(
     bool m_received = false;
     sdp_data.is_pcmu_supported = false;
     sdp_data.is_pcma_supported = false;
+    sdp_data.is_g722_supported = false;
+    sdp_data.is_opus_supported = false;
+    sdp_data.is_amr_supported = false;
+    sdp_data.is_amrwb_supported = false;
 
     while (ptr != end) {
         uint8_t *param_begin = ptr;
@@ -180,6 +190,20 @@ bool parse_sdp_data(
             m_received = true;
             if (!parse_sdp_media_parameter(value_bytes, sdp_data, error))
                 return false;
+        }
+        else if (name == 'a') {
+            std::string a((const char *)value_bytes.begin(), value_bytes.size());
+            if (a.size() >= 7 && a.compare(0, 7, "rtpmap:") == 0) {
+                std::string body = a.substr(7);
+                for (size_t i = 0; i < body.size(); ++i)
+                    body[i] = (char)tolower((unsigned char)body[i]);
+                if (body.find("opus") != std::string::npos)
+                    sdp_data.is_opus_supported = true;
+                if (body.find("amr-wb") != std::string::npos)
+                    sdp_data.is_amrwb_supported = true;
+                else if (body.find("amr/") != std::string::npos)
+                    sdp_data.is_amr_supported = true;
+            }
         }
     }
 

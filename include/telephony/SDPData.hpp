@@ -20,6 +20,10 @@ struct SDPData {
     uint16_t media_port;
     bool is_pcmu_supported;
     bool is_pcma_supported;
+    bool is_g722_supported;
+    bool is_opus_supported;
+    bool is_amr_supported;
+    bool is_amrwb_supported;
 };
 
 

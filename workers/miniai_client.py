@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""MiniAI client: STT WebSocket (8 kHz PCM16), TTS HTTP L16, Ollama LLM.
+"""MiniAI client: STT WebSocket (PCM16), TTS HTTP L16, Ollama LLM.
 
-STT: ws://miniai.worktual.tech:5400  binary PCM16LE mono 8kHz -> JSON {type,text}
+STT: ws://miniai.worktual.tech:5400  binary PCM16LE mono 8/16 kHz
+     -> JSON {type,text}. 16 kHz is sent for G.722 HD captures.
 TTS: POST http://miniai.worktual.tech:5410/synthesize
-     {"session_id","text","voice"} -> audio/L16 8 kHz
+     {"session_id","text","voice","sample_rate"} -> audio/L16 or WAV
 LLM: POST http://miniai.worktual.tech:11434/api/generate  (Ollama)
 """
 from __future__ import print_function
@@ -116,15 +117,16 @@ def _ws_recv(sock, timeout=8.0):
 
 
 def wav_pcm16_mono(path):
+    """Return (pcm16le_mono, sample_rate). Keeps 16 kHz for HD; does not
+    force-decimate G.722 captures down to 8 kHz."""
     with wave.open(path, "rb") as wf:
         ch = wf.getnchannels()
         sw = wf.getsampwidth()
         rate = wf.getframerate()
         raw = wf.readframes(wf.getnframes())
     if sw != 2:
-        return b""
+        return b"", 0
     if ch == 2:
-        # average to mono
         import array
         s = array.array("h")
         s.frombytes(raw)
@@ -132,29 +134,40 @@ def wav_pcm16_mono(path):
         for i in range(0, len(s) - 1, 2):
             mono.append(int((s[i] + s[i + 1]) / 2))
         raw = mono.tobytes()
-    if rate != 8000 and rate > 0:
-        # integer decimate if multiple of 8k
-        if rate % 8000 == 0:
-            step = rate // 8000
+    if rate <= 0:
+        rate = 8000
+    elif rate not in (8000, 16000):
+        target = 16000 if rate >= 16000 else 8000
+        if rate % target == 0:
+            step = rate // target
             import array
             s = array.array("h")
             s.frombytes(raw)
             raw = array.array("h", s[::step]).tobytes()
-    return raw
+            rate = target
+    return raw, rate
 
 
 def stt_transcribe_wav(ws_url, wav_path, timeout=25):
-    """Send 8 kHz PCM16 frames, return concatenated final transcripts."""
+    """Send native-rate PCM16 frames (8 or 16 kHz), return final transcripts."""
     if not ws_url or not wav_path or not os.path.isfile(wav_path):
         return ""
-    pcm = wav_pcm16_mono(wav_path)
+    pcm, rate = wav_pcm16_mono(wav_path)
     if len(pcm) < 800:
         return ""
     host, port, path = parse_ws_url(ws_url)
     sock = _ws_handshake(host, port, path, timeout=timeout)
     finals = []
     try:
-        frame = 320  # 20 ms at 8 kHz
+        try:
+            _ws_send(sock, json.dumps({
+                "type": "start",
+                "sample_rate": int(rate),
+            }).encode("utf-8"), opcode=1)
+        except Exception:
+            pass
+        # 20 ms frames: 320 bytes @ 8 kHz, 640 bytes @ 16 kHz
+        frame = 640 if rate >= 16000 else 320
         for i in range(0, len(pcm), frame):
             _ws_send(sock, pcm[i:i + frame], opcode=2)
         time.sleep(0.8)
@@ -194,14 +207,17 @@ def pcm16_to_wav_bytes(pcm, rate=8000):
     return buf.getvalue()
 
 
-def tts_synthesize(tts_url, text, session_id="sipgw", voice="af_heart"):
+def tts_synthesize(tts_url, text, session_id="sipgw", voice="af_heart",
+                   sample_rate=16000):
     if not tts_url or not (text or "").strip():
         return b""
     base = tts_url.rstrip("/")
+    want = 16000 if int(sample_rate or 0) >= 16000 else 8000
     body = json.dumps({
         "session_id": session_id,
         "text": text.strip(),
         "voice": voice or "af_heart",
+        "sample_rate": want,
     }).encode("utf-8")
     req = urllib.request.Request(base + "/synthesize", data=body, method="POST")
     req.add_header("Content-Type", "application/json")
@@ -213,7 +229,9 @@ def tts_synthesize(tts_url, text, session_id="sipgw", voice="af_heart"):
         return b""
     if not pcm:
         return b""
-    return pcm16_to_wav_bytes(pcm, 8000)
+    if pcm[:4] == b"RIFF":
+        return pcm
+    return pcm16_to_wav_bytes(pcm, want)
 
 
 def llm_complete(llm_url, prompt, model="qwen2.5:7b-instruct-q4_K_M"):

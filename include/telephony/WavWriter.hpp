@@ -95,9 +95,9 @@ private:
 
 class WavPlay {
 public:
-    WavPlay() : fp_(NULL), chans_(1), remain_(0) {}
+    WavPlay() : fp_(NULL), chans_(1), rate_(8000), remain_(0) {}
     ~WavPlay() { close(); }
-    WavPlay(const WavPlay &) : fp_(NULL), chans_(1), remain_(0) {}
+    WavPlay(const WavPlay &) : fp_(NULL), chans_(1), rate_(8000), remain_(0) {}
     WavPlay &operator=(const WavPlay &) {
         close();
         return *this;
@@ -113,6 +113,7 @@ public:
             close(); return false;
         }
         chans_ = 1;
+        rate_ = 8000;
         remain_ = 0;
         for (;;) {
             uint8_t ch[8];
@@ -126,6 +127,11 @@ public:
                 if (sz > n) fseek(fp_, (long)(sz - n), SEEK_CUR);
                 chans_ = (int)(fmt[2] | (fmt[3] << 8));
                 if (chans_ < 1) chans_ = 1;
+                if (n >= 8) {
+                    rate_ = (int)((uint32_t)fmt[4] | ((uint32_t)fmt[5] << 8) |
+                                 ((uint32_t)fmt[6] << 16) | ((uint32_t)fmt[7] << 24));
+                    if (rate_ <= 0) rate_ = 8000;
+                }
             } else if (memcmp(ch, "data", 4) == 0) {
                 remain_ = sz;
                 return true;
@@ -165,10 +171,11 @@ public:
 
     bool eof() const { return !fp_ || remain_ < 2; }
     bool is_open() const { return fp_ != NULL; }
+    int rate() const { return rate_ > 0 ? rate_ : 8000; }
 
 private:
     FILE *fp_;
-    int chans_;
+    int chans_, rate_;
     uint32_t remain_;
     std::string path_;
 };

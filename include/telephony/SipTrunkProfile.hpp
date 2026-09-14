@@ -95,7 +95,7 @@ inline void apply_trunk_globals(const ServiceProviderConfig &sp, int gateway_fal
     if (!sp.auth_username.empty()) telephony::Reg_UserName = sp.auth_username;
     if (!sp.auth_password.empty()) telephony::Reg_PassWord = sp.auth_password;
     if (!sp.pivot_number.empty()) telephony::Pivotno = sp.pivot_number;
-    ::SIP_CODEC_PREFS = sp.codec_prefs.empty() ? "PCMA,PCMU" : sp.codec_prefs;
+    ::SIP_CODEC_PREFS = sp.codec_prefs.empty() ? "PCMA,PCMU,G722" : sp.codec_prefs;
 }
 
 } // namespace sipgw

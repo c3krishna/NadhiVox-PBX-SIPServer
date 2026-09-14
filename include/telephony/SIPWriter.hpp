@@ -470,9 +470,12 @@ public :
         	sdp.begin('t').param("0").param("0").end();
 	        sdp.begin('m').param("audio")
         	    .param(local_rtp_end_point.port())
-	            .param("RTP/AVP").param(Default_RTP_Payload).param(Default_DTMF_Payload).end();
+	            .param("RTP/AVP").param(Default_RTP_Payload);
+                if (pref_has("g722")) sdp.param("9");
+                sdp.param(Default_DTMF_Payload).end();
         	sdp.begin('a').param("rtpmap:").param_without_space(Default_RTP_Payload).param("PCMA/8000").end();
 	        sdp.begin('a').param("rtpmap:").param_without_space(Default_DTMF_Payload).param("telephone-event/8000").end();
+                write_extra_codec_rtpmaps(sdp);
         	sdp.begin('a').param("ptime:20").end();
 	        sdp.begin('a').param("fmtp:").param_without_space(Default_DTMF_Payload).param(" 0-15").end();
        	   //sdp.begin('a').param("sendrecv").end();
@@ -1063,8 +1066,11 @@ public :
         int answer_pt = -1
     ) {
         using namespace misc;
-        int pt = (answer_pt == 0 || answer_pt == 8) ? answer_pt : Default_RTP_Payload;
-        const char *codec_name = (pt == 0) ? "PCMU/8000" : "PCMA/8000";
+        int pt = (answer_pt == 0 || answer_pt == 8 || answer_pt == 9)
+               ? answer_pt : Default_RTP_Payload;
+        const char *codec_name = (pt == 0) ? "PCMU/8000"
+                               : (pt == 9) ? "G722/8000"
+                               : "PCMA/8000";
 
         WritableBuffer<512> sdp_buffer;
         SDPWriter sdp(sdp_buffer.stream());
