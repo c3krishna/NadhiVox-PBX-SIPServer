@@ -3,7 +3,7 @@
 [gateway]
 db_enabled=1
 db_conninfo=host=127.0.0.1 port=5432 user=sipgw password=${DB_PASSWORD} dbname=sipgw
-pbx_refresh_seconds=30
+pbx_refresh_seconds=10
 pbx_qualify_seconds=30
 pbx_persist_bindings=1
 rtp_latch_mode=1

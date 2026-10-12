@@ -21,6 +21,7 @@
 #include <ctime>
 #include <openssl/evp.h>
 #include <boost/bind.hpp>
+#include <boost/function.hpp>
 #include <telephony/PgDatabase.hpp>
 #include <telephony/Config.hpp>
 
@@ -249,6 +250,10 @@ public:
                       boost::bind(&PbxStore::on_extensions, this,
                                   boost::ref(db), _1));
     }
+
+    // Called after each successful extension / DID swap: consumers of the snapshot (the registrar) must reload
+    // here, not right after refresh() returns - refresh() is asynchronous.
+    boost::function<void()> on_snapshot;
 
     bool loaded() const { return loaded_; }
     size_t extension_count() const { return by_aor_.size(); }
@@ -636,6 +641,7 @@ private:
         by_ext_tenant_.swap(by_ext_tenant);
         by_did_.swap(by_did);
         loaded_ = true;
+        if (on_snapshot) on_snapshot();
         db.exec_async(trunk_sql(),
                       boost::bind(&PbxStore::on_trunks, this,
                                   boost::ref(db), _1));

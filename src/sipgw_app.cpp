@@ -2615,9 +2615,8 @@ static void on_binding_change(const std::string &aor,
 // ---- SIPGW-PBX: refresh the subscriber cache ------------------------------
 static void pbx_refresh_tick() {
     if (app.db && app.db->connected()) {
+        // the registrar reloads in store.on_snapshot, once this asynchronous refresh has completed
         app.store.refresh(*app.db);
-        if (app.registrar)
-            app.registrar->load_extensions(app.store.all_extensions());
         if (!app.store.db_trunks().empty()) {
             app.cfg.providers = app.store.db_trunks();
             if (app.cfg.default_provider.empty() && !app.cfg.providers.empty())
@@ -2762,6 +2761,9 @@ int main(int argc, char *argv[]) {
         // is exactly one source of truth for who may register.
         app.registrar->load_extensions(app.store.all_extensions());
         app.registrar->set_binding_change_handler(&on_binding_change);
+        app.store.on_snapshot = []() {
+            if (app.registrar) app.registrar->load_extensions(app.store.all_extensions());
+        };
         app.router = new sipgw::ExtensionRouter(app.store, *app.registrar);
         if (!app.store.db_trunks().empty()) {
             app.cfg.providers = app.store.db_trunks();
