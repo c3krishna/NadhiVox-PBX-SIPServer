@@ -49,3 +49,7 @@ ALTER TABLE pbx_admin_user ADD COLUMN IF NOT EXISTS totp_last_step BIGINT NOT NU
 ALTER TABLE pbx_admin_user ADD COLUMN IF NOT EXISTS recovery_hashes TEXT[] NOT NULL DEFAULT '{}';  -- sha256 of unused recovery codes
 ALTER TABLE pbx_admin_session ADD COLUMN IF NOT EXISTS mfa_pending BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE pbx_admin_session ADD COLUMN IF NOT EXISTS mfa_failures INT NOT NULL DEFAULT 0;
+
+-- the mailbox an extension belongs to (one extension per mailbox and tenant); set by the mail platform / webmail
+ALTER TABLE pbx_extension ADD COLUMN IF NOT EXISTS email VARCHAR(255) NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS pbx_extension_tenant_email ON pbx_extension (tenant_id, lower(email)) WHERE email IS NOT NULL;

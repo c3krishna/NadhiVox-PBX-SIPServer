@@ -238,23 +238,24 @@ const RENDER = {
       if (needTenantForCreate()) return;
       openForm({
         title: "New extension",
-        intro: "Webmail users get their extension automatically at their first sign-in. Create one here for desk phones and softphones.",
+        intro: "Every mailbox gets its extension automatically when the mailbox is created. Create one here for a desk phone, or link it to a mailbox by its email.",
         fields: [
           { name: "tenant_id", label: "Tenant", type: "tenant", value: defaultTenant() },
-          { row: [{ name: "extension", label: "Extension", required: true, inputmode: "numeric", placeholder: "2001" }, { name: "display_name", label: "Name" }] },
+          { row: [{ name: "extension", label: "Extension", inputmode: "numeric", placeholder: "next free", help: "Leave empty for the next free number." }, { name: "display_name", label: "Name" }] },
+          { name: "email", label: "Mailbox (email)", type: "email", placeholder: "name@yourdomain", help: "The person's email on this tenant's domain. One extension per mailbox." },
           { name: "password", label: "SIP password", type: "password", help: "The phone signs in with the extension number and this password. Use 12+ characters." },
           { row: [{ name: "outbound_cli", label: "Outbound caller ID" }, { name: "call_limit", label: "Calls at once", type: "number", value: 2, min: 1 }] },
           { name: "webrtc_allowed", label: "Allow browser (WebRTC) sign-in", type: "checkbox" },
         ],
         submitLabel: "Create extension",
-        onSubmit: async (v) => { await api("/api/agents", { method: "POST", body: v }); closeOverlays(); toast(`Extension ${v.extension} created.`); render(); },
+        onSubmit: async (v) => { const r = await api("/api/agents", { method: "POST", body: v }); closeOverlays(); toast(`Extension ${r.extension} created${r.email ? ` for ${r.email}` : ""}.`); render(); },
       });
     };
     const edit = (r) => openForm({
       title: `Extension ${r.extension}`,
       values: r,
       fields: [
-        { name: "display_name", label: "Name" },
+        { row: [{ name: "display_name", label: "Name" }, { name: "email", label: "Mailbox (email)", type: "email", help: "Empty: not linked to a mailbox." }] },
         { name: "password", label: "New SIP password", type: "password", help: "Leave empty to keep it. A webmail user's phone stops working if you change it here." },
         { row: [{ name: "outbound_cli", label: "Outbound caller ID" }, { name: "call_limit", label: "Calls at once", type: "number", min: 1 }] },
         { row: [{ name: "cf_unconditional", label: "Forward always to" }, { name: "cf_busy", label: "Forward when busy" }] },
@@ -275,13 +276,14 @@ const RENDER = {
     return [
       pageHead("Extensions", "Phones, softphones and webmail users. Changes reach the PBX within 10 seconds.", h("button", { class: "btn primary", onclick: create }, "New extension")),
       card(null, table([
-        { label: "Extension", render: (r) => h("b", {}, r.extension) }, { label: "Name", key: "display_name" }, tenantCol(),
+        { label: "Extension", render: (r) => h("b", {}, r.extension) }, { label: "Name", render: (r) => r.display_name || "—" },
+        { label: "Mailbox", render: (r) => r.email || h("span", { class: "muted" }, "—") }, tenantCol(),
         { label: "Status", render: (r) => (!r.enabled ? pill("Disabled", "bad") : r.online ? pill("Registered", "ok") : pill("Offline")) },
         { label: "Browser", render: (r) => (r.webrtc_allowed ? "Yes" : "No") },
         { label: "DND", render: (r) => (r.dnd ? pill("On", "warn") : "Off") },
         { label: "Forwarding", render: (r) => fwd(r) || "—", cls: "wrap" },
         { label: "", render: (r) => h("div", { class: "row-actions" }, h("button", { class: "btn small", onclick: () => edit(r) }, "Edit"), h("button", { class: "btn small danger", onclick: () => del(r) }, "Delete")) },
-      ], list, ["No extensions yet", "Webmail users appear here after their first sign-in."])),
+      ], list, ["No extensions yet", "Mailboxes get one automatically when they are created."])),
       card("Phone star-codes", h("div", { class: "note" },
         h("p", {}, "From the extension itself: *78 / *79 do not disturb on / off · *72+number / *73 forward always · *90 / *91 forward when busy · *92 / *93 forward on no answer · *70 / *71 always record on / off."),
         h("p", {}, "During a call: *1 record this call · *2 blind transfer · *3 3-way · *4+ext+# consult · *5 complete · *6 cancel."))),

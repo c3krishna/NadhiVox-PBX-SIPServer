@@ -30,6 +30,8 @@ services:
     build: { context: .., dockerfile: deploy/Dockerfile }
     restart: unless-stopped
     network_mode: host
+    # journal instead of json-file: fail2ban (jail nadhivox-sip-register) reads refused REGISTERs from it
+    logging: { driver: journald, options: { tag: sipgw } }
     depends_on: { postgres: { condition: service_healthy } }
     environment:
       SIPGW_CERT_CN: ${PBX_HOSTNAME}

@@ -12,6 +12,7 @@ Env: SIPGW_DB (libpq conninfo), SIPGW_ADMIN_TOKEN (service API token, >= 32 char
 import hashlib
 import os
 import re
+import secrets
 from contextlib import asynccontextmanager
 from typing import List, Optional
 
@@ -427,8 +428,9 @@ def _domains(cur, tid: Optional[int]):
 
 class AgentIn(BaseModel):
     tenant_id: Optional[int] = None
-    extension: str
-    sip_domain: str = ""          # ignored: an extension always lives on its tenant's SIP domain
+    extension: str = ""            # empty: the next free number from FIRST_EXTENSION
+    email: str = ""                # the mailbox this extension belongs to (optional, unique per tenant)
+    sip_domain: str = ""           # ignored: an extension always lives on its tenant's SIP domain
     password: str = ""
     display_name: str = Field(default="", max_length=120)
     webrtc_allowed: bool = False
@@ -444,55 +446,105 @@ class AgentIn(BaseModel):
     agent_label: str = ""
 
 
+FIRST_EXTENSION = int(os.environ.get("SIPGW_FIRST_EXTENSION", "1001"))
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _next_extension(cur, tenant_id: int) -> str:
+    cur.execute("SELECT extension FROM pbx_extension WHERE tenant_id=%s", (tenant_id,))
+    used = {r["extension"] for r in cur.fetchall()}
+    n = FIRST_EXTENSION
+    while str(n) in used:
+        n += 1
+    return str(n)
+
+
+def _clean_email(email: str) -> Optional[str]:
+    email = (email or "").strip().lower()
+    if not email:
+        return None
+    if not EMAIL_RE.match(email):
+        raise HTTPException(400, "Enter a valid email address.")
+    return email
+
+
+def _email_free(cur, tenant_id: int, email: Optional[str], extension_id: Optional[int] = None):
+    if not email:
+        return
+    cur.execute("SELECT extension FROM pbx_extension WHERE tenant_id=%s AND lower(email)=%s"
+                + (" AND extension_id <> %s" if extension_id else ""),
+                (tenant_id, email, extension_id) if extension_id else (tenant_id, email))
+    row = cur.fetchone()
+    if row:
+        raise HTTPException(409, f"{email} already has extension {row['extension']}.")
+
+
+def _insert_extension(cur, t: dict, ext: str, email: Optional[str], body: "AgentIn", password: str) -> dict:
+    domain = t["sip_domain"]
+    cur.execute(
+        """INSERT INTO pbx_extension
+           (tenant_id, extension, email, sip_domain, display_name, realm, ha1, password,
+            webrtc_allowed, outbound_cli, call_limit, dnd, cf_unconditional, cf_busy,
+            cf_no_answer, cf_unreachable, vm_enabled, record_calls, agent_label)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+           RETURNING extension_id, extension, email, sip_domain, ha1""",
+        (t["tenant_id"], ext, email, domain, body.display_name.strip(), domain,
+         ha1(ext, domain, password) if password else None, password or None,
+         body.webrtc_allowed, body.outbound_cli, body.call_limit, body.dnd, body.cf_unconditional, body.cf_busy,
+         body.cf_no_answer, body.cf_unreachable, body.vm_enabled, body.record_calls, body.agent_label))
+    return dict(cur.fetchone())
+
+
 @app.get("/api/agents")
-def list_agents(tenant_id: Optional[int] = None, p: Principal = Depends(require_user)):
+def list_agents(tenant_id: Optional[int] = None, email: Optional[str] = None, p: Principal = Depends(require_user)):
     tid = scope_tenant(p, tenant_id)
     w, a = where_tenant(tid, "e.tenant_id")
+    if email:
+        w += (" AND " if w else " WHERE ") + "lower(e.email) = %s"
+        a = a + [email.strip().lower()]
     with db() as c, cur_of(c) as cur:
         cur.execute(
-            """SELECT e.extension_id, e.tenant_id, t.tenant_name, e.extension, e.sip_domain, e.display_name,
+            """SELECT e.extension_id, e.tenant_id, t.tenant_name, e.extension, e.email, e.sip_domain, e.display_name,
                       e.webrtc_allowed, e.outbound_cli, e.call_limit, e.dnd, e.cf_unconditional, e.cf_busy,
                       e.cf_no_answer, e.cf_unreachable, e.vm_enabled, e.record_calls, e.agent_label, e.enabled,
                       EXISTS (SELECT 1 FROM pbx_binding b WHERE b.aor = e.extension || '@' || e.sip_domain
                               AND b.expires_at > now()) AS online
-               FROM pbx_extension e JOIN pbx_tenant t ON t.tenant_id = e.tenant_id""" + w + " ORDER BY t.tenant_name, e.extension", a)
+               FROM pbx_extension e JOIN pbx_tenant t ON t.tenant_id = e.tenant_id""" + w
+            + " ORDER BY t.tenant_name, length(e.extension), e.extension", a)
         return rows(cur)
 
 
 @app.post("/api/agents")
 def create_agent(body: AgentIn, request: Request, p: Principal = Depends(require_user)):
     ext = body.extension.strip()
-    if not EXTENSION_RE.match(ext):
+    if ext and not EXTENSION_RE.match(ext):
         raise HTTPException(400, "An extension is 2 to 8 digits.")
+    email = _clean_email(body.email)
     with db() as c, cur_of(c) as cur:
         t = tenant_for_write(p, cur, body.tenant_id)
+        if email and email.split("@")[1] != t["sip_domain"].lower():
+            raise HTTPException(400, f"Use a {t['sip_domain']} email address for this tenant.")
         cur.execute("SELECT COUNT(*) AS n FROM pbx_extension WHERE tenant_id=%s", (t["tenant_id"],))
         if cur.fetchone()["n"] >= t["max_agents"]:
             raise HTTPException(400, "This tenant has reached its extension limit.")
+        ext = ext or _next_extension(cur, t["tenant_id"])
         cur.execute("SELECT 1 FROM pbx_extension WHERE tenant_id=%s AND extension=%s", (t["tenant_id"], ext))
         if cur.fetchone():
             raise HTTPException(409, f"Extension {ext} already exists.")
-        domain = t["sip_domain"]
-        digest = ha1(ext, domain, body.password) if body.password else None
-        cur.execute(
-            """INSERT INTO pbx_extension
-               (tenant_id, extension, sip_domain, display_name, realm, ha1, password,
-                webrtc_allowed, outbound_cli, call_limit, dnd, cf_unconditional, cf_busy,
-                cf_no_answer, cf_unreachable, vm_enabled, record_calls, agent_label)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               RETURNING extension_id""",
-            (t["tenant_id"], ext, domain, body.display_name.strip(), domain, digest, body.password or None,
-             body.webrtc_allowed, body.outbound_cli, body.call_limit, body.dnd, body.cf_unconditional, body.cf_busy,
-             body.cf_no_answer, body.cf_unreachable, body.vm_enabled, body.record_calls, body.agent_label))
-        row = dict(cur.fetchone())
-        audit(cur, p, "extension.create", f"{ext}@{domain}", client_ip(request), tenant_id=t["tenant_id"])
+        _email_free(cur, t["tenant_id"], email)
+        # a browser (webmail) extension always gets a random SIP password, so it has a digest to register with
+        password = body.password or (secrets.token_hex(24) if (body.webrtc_allowed or email) else "")
+        row = _insert_extension(cur, t, ext, email, body, password)
+        audit(cur, p, "extension.create", f"{ext}@{t['sip_domain']}" + (f" ({email})" if email else ""), client_ip(request),
+              tenant_id=t["tenant_id"])
         c.commit()
-        return row
+        return {"extension_id": row["extension_id"], "extension": row["extension"], "email": row["email"]}
 
 
 class AgentPut(BaseModel):
     extension_id: int
     display_name: Optional[str] = Field(default=None, max_length=120)
+    email: Optional[str] = None
     dnd: bool = False
     record_calls: bool = False
     cf_unconditional: str = ""
@@ -516,6 +568,12 @@ def put_agent(body: AgentPut, request: Request, p: Principal = Depends(require_u
                cf_unreachable=%s WHERE extension_id=%s""",
             (body.dnd, body.record_calls, body.cf_unconditional.strip(), body.cf_busy.strip(), body.cf_no_answer.strip(),
              body.cf_unreachable.strip(), body.extension_id))
+        if body.email is not None:
+            email = _clean_email(body.email)
+            if email and email.split("@")[1] != e["sip_domain"].lower():
+                raise HTTPException(400, f"Use a {e['sip_domain']} email address for this extension.")
+            _email_free(cur, e["tenant_id"], email, body.extension_id)
+            cur.execute("UPDATE pbx_extension SET email=%s WHERE extension_id=%s", (email, body.extension_id))
         if body.password:
             cur.execute("UPDATE pbx_extension SET password=%s, ha1=%s WHERE extension_id=%s",
                         (body.password, ha1(e["extension"], e["sip_domain"], body.password), body.extension_id))
@@ -537,6 +595,90 @@ def delete_agent(extension_id: int, request: Request, p: Principal = Depends(req
         audit(cur, p, "extension.delete", f"{e['extension']}@{e['sip_domain']}", client_ip(request), tenant_id=e["tenant_id"])
         c.commit()
     return {"ok": True, "extension_id": extension_id}
+
+
+# ---- mailbox <-> extension (service token only: the mail platform and webmail) ---------------------------------------
+
+def require_service(request: Request) -> Principal:
+    p = require_user(request)
+    if p.role != "service":
+        raise HTTPException(403, "For NadhiVox services only.")
+    return p
+
+
+class EnsureIn(BaseModel):
+    email: str = Field(max_length=255)
+    display_name: str = Field(default="", max_length=120)
+    extension_id_hint: Optional[int] = None    # webmail's earlier extension for this mailbox (before emails were stored)
+
+
+def _tenant_of_email(cur, email: str) -> dict:
+    domain = email.split("@")[1]
+    cur.execute("SELECT tenant_id, tenant_name, sip_domain, max_agents, max_trunks, enabled FROM pbx_tenant "
+                "WHERE lower(sip_domain)=%s", (domain,))
+    t = cur.fetchone()
+    if not t or not t["enabled"]:
+        raise HTTPException(404, f"The PBX has no tenant for {domain}.")
+    return dict(t)
+
+
+@app.post("/api/agents/ensure")
+def ensure_agent(body: EnsureIn, request: Request, p: Principal = Depends(require_service)):
+    """The mailbox's extension - created (next free number, browser sign-in allowed, random SIP password) when it has
+    none. Returns the digest HA1 the browser registers with. Called when a mailbox is created and at webmail sign-in."""
+    email = _clean_email(body.email)
+    if not email:
+        raise HTTPException(400, "email required")
+    with db() as c, cur_of(c) as cur:
+        t = _tenant_of_email(cur, email)
+        cur.execute("SELECT extension_id, extension, email, sip_domain, ha1, enabled FROM pbx_extension "
+                    "WHERE tenant_id=%s AND lower(email)=%s", (t["tenant_id"], email))
+        row = cur.fetchone()
+        created = False
+        if not row and body.extension_id_hint:
+            # an extension webmail made before extensions carried emails: claim it if it is unowned and in this tenant
+            cur.execute("UPDATE pbx_extension SET email=%s WHERE extension_id=%s AND tenant_id=%s AND email IS NULL "
+                        "RETURNING extension_id, extension, email, sip_domain, ha1, enabled",
+                        (email, body.extension_id_hint, t["tenant_id"]))
+            row = cur.fetchone()
+            if row:
+                audit(cur, p, "extension.link", f"{row['extension']}@{t['sip_domain']} ({email})", client_ip(request), tenant_id=t["tenant_id"])
+        if not row:
+            cur.execute("SELECT COUNT(*) AS n FROM pbx_extension WHERE tenant_id=%s", (t["tenant_id"],))
+            if cur.fetchone()["n"] >= t["max_agents"]:
+                raise HTTPException(409, "This tenant has reached its extension limit.")
+            ext = _next_extension(cur, t["tenant_id"])
+            spec = AgentIn(email=email, display_name=body.display_name, webrtc_allowed=True)
+            row = _insert_extension(cur, t, ext, email, spec, secrets.token_hex(24))
+            row["enabled"] = True
+            created = True
+            audit(cur, p, "extension.create", f"{ext}@{t['sip_domain']} ({email})", client_ip(request), tenant_id=t["tenant_id"])
+        elif not row["ha1"]:
+            # made in the admin without a password: give it one so the browser can register
+            pw = secrets.token_hex(24)
+            cur.execute("UPDATE pbx_extension SET password=%s, ha1=%s, webrtc_allowed=TRUE WHERE extension_id=%s RETURNING ha1",
+                        (pw, ha1(row["extension"], row["sip_domain"], pw), row["extension_id"]))
+            row = {**row, "ha1": cur.fetchone()["ha1"]}
+        c.commit()
+    return {"extension_id": row["extension_id"], "extension": row["extension"], "sip_domain": row["sip_domain"],
+            "realm": row["sip_domain"], "ha1": row["ha1"], "enabled": row["enabled"], "created": created}
+
+
+@app.delete("/api/agents/by-email")
+def delete_agent_by_email(email: str, request: Request, p: Principal = Depends(require_service)):
+    """A mailbox was deleted: its extension goes too (calls and records stay)."""
+    email = _clean_email(email)
+    with db() as c, cur_of(c) as cur:
+        t = _tenant_of_email(cur, email)
+        cur.execute("DELETE FROM pbx_extension WHERE tenant_id=%s AND lower(email)=%s RETURNING extension",
+                    (t["tenant_id"], email))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "no extension for that mailbox")
+        audit(cur, p, "extension.delete", f"{row['extension']}@{t['sip_domain']} ({email}, mailbox deleted)", client_ip(request),
+              tenant_id=t["tenant_id"])
+        c.commit()
+    return {"ok": True, "extension": row["extension"]}
 
 
 # ---- DIDs ------------------------------------------------------------------------------------------------------------

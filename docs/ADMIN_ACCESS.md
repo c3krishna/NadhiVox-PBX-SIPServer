@@ -48,3 +48,21 @@ From the command line on the PBX host (prints a temporary password once):
 
 `ADMIN_TOKEN` in `deploy/.env` (`Authorization: Bearer ...`) is for other NadhiVox services, such as webmail creating
 extensions. It has platform reach and must never be typed into a browser.
+
+## Mailboxes and extensions
+
+Each mailbox has one extension on its domain's tenant. The PBX keeps that mapping in `pbx_extension.email`:
+
+- Creating a mailbox in the mail admin (admin.nadhivox.in) creates its extension: the next free number from 1001, with
+  browser sign-in allowed. Deleting the mailbox removes the extension. At every start the mail API also creates any
+  extension that is missing.
+- Webmail asks the PBX for the mailbox's extension at sign-in (`POST /api/agents/ensure`, service token). Only the
+  digest HA1 reaches the browser.
+- In this console, Extensions shows the mailbox of each extension. You can link an extension to a mailbox or change
+  the link. A new extension's number may be left empty to get the next free one.
+
+## fail2ban (deploy/fail2ban)
+
+Jails: `sshd`; `nadhivox-sip-register` (SIP REGISTERs with a wrong password, which sipgw logs as `bad-credentials`;
+read from the journal); `nadhivox-pbx-admin` (refused sign-ins and two-step codes in the nginx log). Bans last 1 hour
+and double for each repeat, up to 1 week. The mail host is never banned. Install with `deploy/fail2ban/install.sh`.

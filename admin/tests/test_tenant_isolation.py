@@ -354,3 +354,59 @@ def test_only_the_platform_resets_two_step(ids):
     owner = client("owner@platform.test")
     assert owner.post("/api/users/reset-mfa", json={"user_id": uid}, headers=CSRF).status_code == 200
     assert sql("SELECT totp_enabled, totp_secret FROM pbx_admin_user WHERE user_id=%s", (uid,))[0] == (False, None)
+
+
+# ---- mailbox <-> extension -------------------------------------------------------------------------------------------
+
+def test_extension_numbers_and_emails(ids):
+    c = client("admin@a.test")
+    r = c.post("/api/agents", json={"display_name": "Auto", "email": "Auto.User@a.test"}, headers=CSRF)
+    assert r.status_code == 200, r.text
+    ext = r.json()["extension"]
+    assert ext.isdigit() and int(ext) >= 1001 and r.json()["email"] == "auto.user@a.test"
+    assert sql("SELECT ha1 IS NOT NULL FROM pbx_extension WHERE extension_id=%s", (r.json()["extension_id"],))[0][0] is True
+    assert c.post("/api/agents", json={"email": "auto.user@a.test"}, headers=CSRF).status_code == 409   # one per mailbox
+    assert c.post("/api/agents", json={"email": "someone@b.test"}, headers=CSRF).status_code == 400     # other domain
+    assert c.post("/api/agents", json={"email": "not-an-email"}, headers=CSRF).status_code == 400
+    eid = r.json()["extension_id"]
+    assert c.put("/api/agents", json={"extension_id": eid, "email": "renamed@a.test"}, headers=CSRF).status_code == 200
+    assert c.get("/api/agents?email=renamed@a.test").json()[0]["extension"] == ext
+    assert c.put("/api/agents", json={"extension_id": eid, "email": ""}, headers=CSRF).status_code == 200
+    assert sql("SELECT email FROM pbx_extension WHERE extension_id=%s", (eid,))[0][0] is None
+
+
+def test_ensure_creates_once_and_returns_the_digest(ids):
+    c = TestClient(app, base_url="https://testserver")
+    r1 = c.post("/api/agents/ensure", headers=SERVICE, json={"email": "New.Mailbox@b.test", "display_name": "New Mailbox"})
+    assert r1.status_code == 200, r1.text
+    j = r1.json()
+    assert j["created"] is True and j["sip_domain"] == "b.test" and len(j["ha1"]) == 32
+    row = sql("SELECT tenant_id, email, ha1, webrtc_allowed, display_name FROM pbx_extension WHERE extension_id=%s", (j["extension_id"],))[0]
+    assert row == (ids["b"]["tid"], "new.mailbox@b.test", j["ha1"], True, "New Mailbox")
+    r2 = c.post("/api/agents/ensure", headers=SERVICE, json={"email": "new.mailbox@b.test"}).json()
+    assert r2["created"] is False and r2["extension"] == j["extension"] and r2["ha1"] == j["ha1"]
+    assert c.post("/api/agents/ensure", headers=SERVICE, json={"email": "x@unknown.test"}).status_code == 404
+
+
+def test_ensure_links_an_earlier_webmail_extension(ids):
+    eid = sql("INSERT INTO pbx_extension (tenant_id, extension, sip_domain, realm, ha1, enabled, webrtc_allowed) "
+              "VALUES (%s,'1999','b.test','b.test','0123456789abcdef0123456789abcdef',TRUE,TRUE) RETURNING extension_id", (ids["b"]["tid"],))[0][0]
+    c = TestClient(app, base_url="https://testserver")
+    r = c.post("/api/agents/ensure", headers=SERVICE, json={"email": "early@b.test", "extension_id_hint": eid}).json()
+    assert r["created"] is False and r["extension"] == "1999" and r["ha1"] == "0123456789abcdef0123456789abcdef"
+    # a hint pointing into another tenant is not taken
+    r2 = c.post("/api/agents/ensure", headers=SERVICE, json={"email": "other@a.test", "extension_id_hint": eid}).json()
+    assert r2["created"] is True and r2["extension"] != "1999"
+
+
+def test_mailbox_removal_and_service_only_endpoints(ids):
+    c = TestClient(app, base_url="https://testserver")
+    c.post("/api/agents/ensure", headers=SERVICE, json={"email": "leaving@a.test"})
+    a = client("admin@a.test")
+    owner = client("owner@platform.test")
+    for who in (a, owner):
+        assert who.post("/api/agents/ensure", json={"email": "x@a.test"}, headers=CSRF).status_code == 403
+        assert who.delete("/api/agents/by-email?email=leaving@a.test", headers=CSRF).status_code == 403
+    assert c.delete("/api/agents/by-email?email=leaving@a.test", headers=SERVICE).status_code == 200
+    assert c.delete("/api/agents/by-email?email=leaving@a.test", headers=SERVICE).status_code == 404
+    assert sql("SELECT COUNT(*) FROM pbx_extension WHERE email='leaving@a.test'")[0][0] == 0

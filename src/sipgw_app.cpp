@@ -2160,7 +2160,12 @@ static bool on_register(const SIPRequest &request, const ByteRange &raw,
         sipgw::raw_header_value(raw_msg, "Expires"),
         sipgw::raw_header_value(raw_msg, "User-Agent"),
         from.ip_address().to_string(), from.port(), "UDP");
-    std::cout << "\n[REGISTRAR] " << from << " -> " << r.code << std::flush;
+    // a refused REGISTER that carried credentials is a wrong password (fail2ban counts these); a 401 without them is
+    // just the normal digest challenge
+    bool had_auth = !sipgw::raw_header_value(raw_msg, "Authorization").empty();
+    std::cout << "\n[REGISTRAR] " << from << " -> " << r.code
+              << ((r.code == 401 || r.code == 403) && had_auth ? " bad-credentials" : (r.code == 403 ? " refused" : ""))
+              << std::flush;
     response_out = r.response;
     return true;
 }
