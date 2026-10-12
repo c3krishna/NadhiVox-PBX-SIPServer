@@ -2,6 +2,7 @@
 
     docker compose exec admin python -m admin.manage create-superadmin owner@example.com "Platform Owner"
     docker compose exec admin python -m admin.manage reset-password owner@example.com
+    docker compose exec admin python -m admin.manage reset-mfa owner@example.com     (lost authenticator)
 
 Prints a temporary password once; it must be changed at the first sign-in.
 """
@@ -13,6 +14,19 @@ from admin import auth
 
 
 def main(argv):
+    if len(argv) == 2 and argv[0] == "reset-mfa":
+        auth.migrate()
+        with auth.db() as c, c.cursor() as cur:
+            cur.execute("SELECT user_id FROM pbx_admin_user WHERE lower(email)=%s", (argv[1].strip().lower(),))
+            row = cur.fetchone()
+            if not row:
+                print(f"{argv[1]}: no such admin", file=sys.stderr)
+                return 1
+            auth.mfa_reset(cur, row[0])
+            cur.execute("INSERT INTO pbx_admin_audit (actor, role, action, target) VALUES ('console', 'service', 'user.reset_mfa', %s)", (argv[1],))
+            c.commit()
+        print(f"two-step sign-in reset for {argv[1]}: set it up again at the next sign-in")
+        return 0
     if len(argv) < 2 or argv[0] not in ("create-superadmin", "reset-password"):
         print(__doc__)
         return 2

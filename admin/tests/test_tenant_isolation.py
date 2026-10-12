@@ -18,6 +18,7 @@ from admin.app import app  # noqa: E402
 SERVICE = {"Authorization": "Bearer " + "t" * 48}
 CSRF = {"X-PBX-Admin": "1"}
 PW = "Correct-Horse-9-Battery"
+OWNER_SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
 
 
 def sql(q, args=()):
@@ -59,9 +60,15 @@ def ids():
         sql("INSERT INTO pbx_admin_user (email, name, role, tenant_id, password_hash, must_change_password) VALUES (%s,%s,'tenant_admin',%s,%s,FALSE)",
             (f"admin@{domain}", f"Admin {key.upper()}", tid, auth.hash_password(PW)))
         out[key]["vm"] = vm[0][0]
-    sql("INSERT INTO pbx_admin_user (email, name, role, password_hash, must_change_password) VALUES ('owner@platform.test','Owner','super_admin',%s,FALSE)",
-        (auth.hash_password(PW),))
+    # the platform owner has two-step sign-in on (required for platform admins)
+    sql("""INSERT INTO pbx_admin_user (email, name, role, password_hash, must_change_password, totp_secret, totp_enabled)
+           VALUES ('owner@platform.test','Owner','super_admin',%s,FALSE,%s,TRUE)""", (auth.hash_password(PW), OWNER_SECRET))
     return out
+
+
+def now_code(secret):
+    import time
+    return auth.totp_code(secret, int(time.time() // 30))
 
 
 def client(email=None, password=PW):
@@ -69,6 +76,12 @@ def client(email=None, password=PW):
     if email:
         r = c.post("/api/auth/login", json={"email": email, "password": password})
         assert r.status_code == 200, r.text
+        if r.json()["user"]["mfa_pending"]:
+            # tests sign the owner in many times within one 30 s step: forget the last used step first
+            sql("UPDATE pbx_admin_user SET totp_last_step=0 WHERE lower(email)=%s", (email,))
+            secret = sql("SELECT totp_secret FROM pbx_admin_user WHERE lower(email)=%s", (email,))[0][0]
+            v = c.post("/api/auth/mfa/verify", json={"code": now_code(secret)}, headers=CSRF)
+            assert v.status_code == 200, v.text
     return c
 
 
@@ -268,3 +281,76 @@ def test_every_change_is_audited(ids):
     assert {"auth.login", "extension.create", "user.create", "tenant.create", "did.upload"} <= actions
     a_rows = client("admin@a.test").get("/api/audit").json()
     assert a_rows and all(r["tenant_id"] == ids["a"]["tid"] for r in a_rows)
+
+
+# ---- two-step sign-in --------------------------------------------------------------------------------------------------
+
+def test_new_platform_admin_must_set_up_two_step(ids):
+    owner = client("owner@platform.test")
+    temp = owner.post("/api/users", json={"email": "second-owner@platform.test", "role": "super_admin"}, headers=CSRF).json()["temporary_password"]
+    c = client("second-owner@platform.test", temp)
+    assert c.post("/api/auth/password", json={"current": temp, "new": "Second-Owner-Pass-1"}, headers=CSRF).status_code == 200
+    me = c.get("/api/auth/me").json()["user"]
+    assert me["mfa_setup_required"] is True and me["mfa_enabled"] is False
+    assert c.get("/api/agents").status_code == 403            # nothing before two-step sign-in is set up
+    setup = c.post("/api/auth/mfa/setup", headers=CSRF).json()
+    assert setup["qr"].startswith("data:image/svg+xml;base64,") and "secret=" in setup["otpauth_uri"]
+    secret = setup["secret"].replace(" ", "")
+    assert c.post("/api/auth/mfa/enable", json={"code": "000000"}, headers=CSRF).status_code == 400
+    r = c.post("/api/auth/mfa/enable", json={"code": now_code(secret)}, headers=CSRF)
+    assert r.status_code == 200 and len(r.json()["recovery_codes"]) == 10
+    assert c.get("/api/agents").status_code == 200
+    # platform admins cannot turn it off
+    assert c.post("/api/auth/mfa/disable", json={"password": "Second-Owner-Pass-1"}, headers=CSRF).status_code == 400
+
+
+def test_sign_in_needs_the_code_and_codes_work_once(ids):
+    sql("UPDATE pbx_admin_user SET totp_last_step=0 WHERE email='owner@platform.test'")
+    c = TestClient(app, base_url="https://testserver")
+    r = c.post("/api/auth/login", json={"email": "owner@platform.test", "password": PW})
+    assert r.json()["user"]["mfa_pending"] is True
+    assert c.get("/api/agents").status_code == 403
+    assert c.post("/api/auth/mfa/verify", json={"code": "123456"}, headers=CSRF).status_code == 400
+    code = now_code(OWNER_SECRET)
+    assert c.post("/api/auth/mfa/verify", json={"code": code}, headers=CSRF).status_code == 200
+    assert c.get("/api/agents").status_code == 200
+    # the same code cannot open a second session
+    c2 = TestClient(app, base_url="https://testserver")
+    c2.post("/api/auth/login", json={"email": "owner@platform.test", "password": PW})
+    assert c2.post("/api/auth/mfa/verify", json={"code": code}, headers=CSRF).status_code == 400
+
+
+def test_recovery_codes_and_wrong_code_limit(ids):
+    owner = client("owner@platform.test")
+    temp = owner.post("/api/users", json={"email": "mfa@a.test", "tenant_id": ids["a"]["tid"]}, headers=CSRF).json()["temporary_password"]
+    t = client("mfa@a.test", temp)
+    t.post("/api/auth/password", json={"current": temp, "new": "Tenant-Mfa-Pass-77"}, headers=CSRF)
+    assert t.get("/api/auth/me").json()["user"]["mfa_setup_required"] is False      # optional for tenant admins
+    secret = t.post("/api/auth/mfa/setup", headers=CSRF).json()["secret"].replace(" ", "")
+    codes = t.post("/api/auth/mfa/enable", json={"code": now_code(secret)}, headers=CSRF).json()["recovery_codes"]
+    # a recovery code signs in once
+    for expected in (200, 400):
+        c = TestClient(app, base_url="https://testserver")
+        c.post("/api/auth/login", json={"email": "mfa@a.test", "password": "Tenant-Mfa-Pass-77"})
+        assert c.post("/api/auth/mfa/verify", json={"code": codes[0].upper()}, headers=CSRF).status_code == expected
+    # 5 wrong codes end the session
+    c = TestClient(app, base_url="https://testserver")
+    c.post("/api/auth/login", json={"email": "mfa@a.test", "password": "Tenant-Mfa-Pass-77"})
+    statuses = [c.post("/api/auth/mfa/verify", json={"code": "000001"}, headers=CSRF).status_code for _ in range(auth.MFA_MAX_FAILURES)]
+    assert statuses[-1] == 401 and c.get("/api/auth/me").status_code == 401
+    # a tenant admin may turn it off again, with their password
+    t2 = TestClient(app, base_url="https://testserver")
+    t2.post("/api/auth/login", json={"email": "mfa@a.test", "password": "Tenant-Mfa-Pass-77"})
+    t2.post("/api/auth/mfa/verify", json={"code": codes[1]}, headers=CSRF)
+    assert t2.post("/api/auth/mfa/disable", json={"password": "wrong"}, headers=CSRF).status_code == 400
+    assert t2.post("/api/auth/mfa/disable", json={"password": "Tenant-Mfa-Pass-77"}, headers=CSRF).status_code == 200
+
+
+def test_only_the_platform_resets_two_step(ids):
+    uid = sql("SELECT user_id FROM pbx_admin_user WHERE email='mfa@a.test'")[0][0]
+    sql("UPDATE pbx_admin_user SET totp_enabled=TRUE, totp_secret=%s WHERE user_id=%s", (OWNER_SECRET, uid))
+    a = client("admin@a.test")
+    assert a.post("/api/users/reset-mfa", json={"user_id": uid}, headers=CSRF).status_code == 403
+    owner = client("owner@platform.test")
+    assert owner.post("/api/users/reset-mfa", json={"user_id": uid}, headers=CSRF).status_code == 200
+    assert sql("SELECT totp_enabled, totp_secret FROM pbx_admin_user WHERE user_id=%s", (uid,))[0] == (False, None)

@@ -21,6 +21,15 @@ Argon2id. The session cookie is HttpOnly, Secure and SameSite=Strict.
 - `admin/tests/test_tenant_isolation.py` (run it with `tests/run_admin_tests.sh`) checks all of the above against a
   real PostgreSQL.
 
+## Two-step sign-in
+
+- Platform admins must use an authenticator app (TOTP). After their first password change they scan a QR code, confirm
+  a code, and save 10 recovery codes (shown once). Every sign-in after that asks for a code.
+- Tenant admins can turn it on from the account menu, and off again with their password.
+- Each code works once. 5 wrong codes end the sign-in. A recovery code also works once.
+- Lost phone: sign in with a recovery code, or have another platform admin use Admins → Reset two-step. On the host:
+  `docker compose exec admin python -m admin.manage reset-mfa <email>`.
+
 ## Accounts
 
 - New admins get a temporary password. It is shown once to whoever created the account, and must be changed at the

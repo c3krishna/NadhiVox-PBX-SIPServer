@@ -41,3 +41,11 @@ CREATE TABLE IF NOT EXISTS pbx_admin_audit (
     ip         VARCHAR(64)  NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS pbx_admin_audit_tenant_at ON pbx_admin_audit (tenant_id, at DESC);
+
+-- two-step sign-in (TOTP, RFC 6238): required for platform admins, optional for tenant admins
+ALTER TABLE pbx_admin_user ADD COLUMN IF NOT EXISTS totp_secret VARCHAR(64) NULL;
+ALTER TABLE pbx_admin_user ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE pbx_admin_user ADD COLUMN IF NOT EXISTS totp_last_step BIGINT NOT NULL DEFAULT 0;     -- a code is accepted once
+ALTER TABLE pbx_admin_user ADD COLUMN IF NOT EXISTS recovery_hashes TEXT[] NOT NULL DEFAULT '{}';  -- sha256 of unused recovery codes
+ALTER TABLE pbx_admin_session ADD COLUMN IF NOT EXISTS mfa_pending BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE pbx_admin_session ADD COLUMN IF NOT EXISTS mfa_failures INT NOT NULL DEFAULT 0;

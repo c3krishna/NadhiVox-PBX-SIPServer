@@ -108,7 +108,8 @@ def me_payload(p: Principal):
             cur.execute("SELECT tenant_id, tenant_name, sip_domain FROM pbx_tenant WHERE tenant_id=%s", (p.tenant_id,))
             tenant = cur.fetchone()
     return {"user": {"email": p.email, "name": p.name, "role": p.role, "tenant": dict(tenant) if tenant else None,
-                     "must_change_password": p.must_change_password}}
+                     "must_change_password": p.must_change_password, "mfa_enabled": p.mfa_enabled,
+                     "mfa_pending": p.mfa_pending, "mfa_setup_required": p.role == "super_admin" and not p.mfa_enabled}}
 
 
 @app.post("/api/auth/login")
@@ -146,6 +147,37 @@ def password(body: PasswordIn, request: Request, p: Principal = Depends(require_
     return {"ok": True}
 
 
+class CodeIn(BaseModel):
+    code: str = Field(max_length=32)
+
+
+class DisableMfaIn(BaseModel):
+    password: str = Field(max_length=256)
+
+
+@app.post("/api/auth/mfa/setup")
+def mfa_setup(p: Principal = Depends(require_user)):
+    return auth.mfa_setup(p)
+
+
+@app.post("/api/auth/mfa/enable")
+def mfa_enable(body: CodeIn, request: Request, p: Principal = Depends(require_user)):
+    # recovery codes are shown once, here
+    return {"recovery_codes": auth.mfa_enable(p, body.code, request)}
+
+
+@app.post("/api/auth/mfa/verify")
+def mfa_verify(body: CodeIn, request: Request, p: Principal = Depends(require_user)):
+    auth.mfa_verify(request, body.code)
+    return me_payload(auth.current_principal(request))
+
+
+@app.post("/api/auth/mfa/disable")
+def mfa_disable(body: DisableMfaIn, request: Request, p: Principal = Depends(require_user)):
+    auth.mfa_disable(p, body.password, request)
+    return {"ok": True}
+
+
 # ---- admins ----------------------------------------------------------------------------------------------------------
 
 class UserIn(BaseModel):
@@ -178,7 +210,8 @@ def list_users(tenant_id: Optional[int] = None, p: Principal = Depends(require_u
     tid = scope_tenant(p, tenant_id)
     with db() as c, cur_of(c) as cur:
         sql = """SELECT u.user_id, u.email, u.name, u.role, u.tenant_id, t.tenant_name, u.enabled, u.must_change_password,
-                        u.last_login_at, u.created_at, (u.locked_until IS NOT NULL AND u.locked_until > now()) AS locked
+                        u.last_login_at, u.created_at, u.totp_enabled AS mfa_enabled,
+                        (u.locked_until IS NOT NULL AND u.locked_until > now()) AS locked
                  FROM pbx_admin_user u LEFT JOIN pbx_tenant t ON t.tenant_id = u.tenant_id"""
         if tid:
             cur.execute(sql + " WHERE u.tenant_id=%s ORDER BY u.email", (tid,))
@@ -243,6 +276,21 @@ def reset_user(body: UserRef, request: Request, p: Principal = Depends(require_u
         audit(cur, p, "user.reset_password", u["email"], client_ip(request), tenant_id=u["tenant_id"])
         c.commit()
     return {"email": u["email"], "temporary_password": temp}
+
+
+@app.post("/api/users/reset-mfa")
+def reset_user_mfa(body: UserRef, request: Request, p: Principal = Depends(require_user)):
+    """Lost phone: turn another admin's two-step sign-in off (platform admins set it up again at their next sign-in)."""
+    if not p.is_platform:
+        raise HTTPException(403, "Ask the platform owner to reset two-step sign-in.")
+    with db() as c, cur_of(c) as cur:
+        u = _owned_user(p, cur, body.user_id)
+        if u["user_id"] == p.user_id:
+            raise HTTPException(400, "You cannot reset your own two-step sign-in here.")
+        auth.mfa_reset(cur, u["user_id"])
+        audit(cur, p, "user.reset_mfa", u["email"], client_ip(request), tenant_id=u["tenant_id"])
+        c.commit()
+    return {"ok": True}
 
 
 @app.delete("/api/users")

@@ -514,6 +514,10 @@ const RENDER = {
       showSecret("Password reset", `Give ${out.email} this temporary password:`, out.temporary_password);
       render();
     };
+    const resetMfa = async (r) => {
+      if (!(await confirmDialog(`Reset two-step sign-in for ${r.email}?`, "For a lost phone. They are signed out; platform admins set it up again at their next sign-in.", "Reset two-step"))) return;
+      await api("/api/users/reset-mfa", { method: "POST", body: { user_id: r.user_id } }); toast(`Two-step sign-in reset for ${r.email}.`); render();
+    };
     const toggle = async (r) => { await api("/api/users", { method: "PUT", body: { user_id: r.user_id, enabled: !r.enabled } }); toast(r.enabled ? `${r.email} disabled.` : `${r.email} enabled.`); render(); };
     const del = async (r) => { if (!(await confirmDialog(`Delete ${r.email}?`, "They can no longer sign in.", "Delete", true))) return; await api(`/api/users?user_id=${r.user_id}`, { method: "DELETE" }); toast(`${r.email} deleted.`); render(); };
     const self = (r) => r.email === state.me.email;
@@ -524,9 +528,11 @@ const RENDER = {
         { label: "Role", render: (r) => (r.role === "super_admin" ? h("span", { class: "badge" }, "Platform") : "Tenant admin") },
         isPlatform() && !state.scope ? { label: "Tenant", render: (r) => r.tenant_name || "All" } : null,
         { label: "Status", render: (r) => (!r.enabled ? pill("Disabled", "bad") : r.locked ? pill("Locked", "bad") : r.must_change_password ? pill("Invited", "warn") : pill("Active", "ok")) },
+        { label: "Two-step", render: (r) => (r.mfa_enabled ? pill("On", "ok") : r.role === "super_admin" ? pill("Not set up", "warn") : "Off") },
         { label: "Last sign-in", render: (r) => fmtTime(r.last_login_at) },
         { label: "", render: (r) => (self(r) ? h("span", { class: "muted" }, "You") : h("div", { class: "row-actions" },
           h("button", { class: "btn small", onclick: () => reset(r) }, "Reset password"),
+          isPlatform() && r.mfa_enabled ? h("button", { class: "btn small", onclick: () => resetMfa(r) }, "Reset two-step") : null,
           h("button", { class: "btn small", onclick: () => toggle(r) }, r.enabled ? "Disable" : "Enable"),
           h("button", { class: "btn small danger", onclick: () => del(r) }, "Delete"))) },
       ], list, ["No admins"])),
@@ -624,6 +630,7 @@ function nav() {
 function userMenu() {
   const pop = h("div", { class: "menu-pop", hidden: true },
     h("button", { onclick: () => { pop.hidden = true; changePasswordForm(); } }, "Change password"),
+    h("button", { onclick: () => { pop.hidden = true; twoStepDialog(); } }, state.me.mfa_enabled ? "Two-step sign-in: on" : "Turn on two-step sign-in"),
     h("button", { onclick: async () => { await api("/api/auth/logout", { method: "POST", body: {} }).catch(() => null); state.me = null; renderLogin(); } }, "Sign out"));
   const btn = h("button", { class: "icon-btn", "aria-label": "Account", "aria-haspopup": "menu", onclick: (e) => { e.stopPropagation(); pop.hidden = !pop.hidden; } }, h("span", { class: "avatar" }, initials(state.me.name || state.me.email)));
   return h("div", { class: "menu" }, btn, pop);
@@ -700,7 +707,7 @@ function renderForcedChange() {
   const form = h("form", { class: "field", style: "gap:14px" }, passwordFields(), err, btn);
   form.addEventListener("submit", async (e) => {
     e.preventDefault(); btn.disabled = true; err.hidden = true;
-    try { await submitPassword(form, err); state.me.must_change_password = false; await signedIn(state.me); toast("Password changed."); }
+    try { await submitPassword(form, err); const r = await api("/api/auth/me"); await signedIn(r.user); toast("Password changed."); }
     catch (ex) { err.textContent = ex.message; err.hidden = false; }
     finally { btn.disabled = false; }
   });
@@ -722,10 +729,98 @@ function changePasswordForm() {
 }
 async function signedIn(user) {
   state.me = user;
+  if (user.mfa_pending) return renderMfaCode();
   if (user.must_change_password) return renderForcedChange();
+  if (user.mfa_setup_required) return renderMfaSetup(true);
   if (user.role !== "tenant_admin") await loadTenants(); else state.tenants = user.tenant ? [user.tenant] : [];
   state.page = location.hash.slice(1) || "overview";
   render();
+}
+
+/* ---------- two-step sign-in ---------- */
+function codeInput(name) {
+  return h("input", { type: "text", name, inputmode: "numeric", autocomplete: "one-time-code", maxlength: 12, required: true, placeholder: "123456", style: "font-size:22px;letter-spacing:0.25em;text-align:center" });
+}
+function renderMfaCode() {
+  const err = h("div", { class: "form-error", hidden: true });
+  const btn = h("button", { class: "btn primary block", type: "submit" }, "Verify");
+  const form = h("form", { class: "field", style: "gap:14px" }, h("label", { class: "field" }, h("span", {}, "Code from your authenticator app"), codeInput("code"), h("small", {}, "Lost your phone? Enter one of your recovery codes instead.")), err, btn);
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault(); btn.disabled = true; err.hidden = true;
+    try { const r = await api("/api/auth/mfa/verify", { method: "POST", body: { code: form.elements.code.value } }); await signedIn(r.user); }
+    catch (ex) { if (ex.status === 401) { state.me = null; renderLogin(ex.message); return; } err.textContent = ex.message; err.hidden = false; form.elements.code.select(); }
+    finally { btn.disabled = false; }
+  });
+  gate(h("h1", {}, "Two-step sign-in"), h("p", {}, `Signed in as ${state.me.email}. Enter the 6-digit code.`), form,
+    h("button", { class: "link", type: "button", onclick: async () => { await api("/api/auth/logout", { method: "POST", body: {} }).catch(() => null); state.me = null; renderLogin(); } }, "Use another account"));
+  form.elements.code.focus();
+}
+function recoveryView(codes, onDone) {
+  const text = codes.join("\n");
+  const copy = h("button", { class: "btn small", type: "button", onclick: async () => { try { await navigator.clipboard.writeText(text); copy.textContent = "Copied"; } catch { copy.textContent = "Select and copy"; } } }, "Copy all");
+  return [
+    h("h1", {}, "Save your recovery codes"),
+    h("p", {}, "Each code signs you in once if you lose your phone. Keep them somewhere safe - they are shown only now."),
+    h("div", { class: "secret", style: "display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 16px;font-size:15px" }, codes.map((c) => h("span", {}, c))),
+    h("div", { class: "actions" }, copy),
+    h("button", { class: "btn primary block", type: "button", onclick: onDone }, "I have saved them"),
+  ];
+}
+async function mfaSetupBody(onEnabled) {
+  const s = await api("/api/auth/mfa/setup", { method: "POST", body: {} });
+  const err = h("div", { class: "form-error", hidden: true });
+  const btn = h("button", { class: "btn primary block", type: "submit" }, "Turn on");
+  const form = h("form", { class: "field", style: "gap:14px" }, h("label", { class: "field" }, h("span", {}, "Code shown in the app"), codeInput("code")), err, btn);
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault(); btn.disabled = true; err.hidden = true;
+    try { const r = await api("/api/auth/mfa/enable", { method: "POST", body: { code: form.elements.code.value } }); onEnabled(r.recovery_codes); }
+    catch (ex) { err.textContent = ex.message; err.hidden = false; }
+    finally { btn.disabled = false; }
+  });
+  return [
+    h("p", {}, "1. Scan this with an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, Authy…)."),
+    h("img", { src: s.qr, alt: "QR code for your authenticator app", width: 200, height: 200, style: "display:block;margin:0 auto;border-radius:8px;background:#fff" }),
+    h("p", { class: "muted", style: "font-size:13px" }, "Can't scan? Enter this key: ", h("code", {}, s.secret)),
+    h("p", {}, "2. Enter the 6-digit code it shows."),
+    form,
+  ];
+}
+async function renderMfaSetup(required) {
+  gate(h("p", { class: "muted" }, "Loading…"));
+  try {
+    const body = await mfaSetupBody((codes) => gate(...recoveryView(codes, async () => { const r = await api("/api/auth/me"); await signedIn(r.user); })));
+    gate(h("h1", {}, "Set up two-step sign-in"), h("p", {}, required ? "Platform admins need a code from their phone at every sign-in." : "A code from your phone at every sign-in."), ...body,
+      h("button", { class: "link", type: "button", onclick: async () => { await api("/api/auth/logout", { method: "POST", body: {} }).catch(() => null); state.me = null; renderLogin(); } }, "Sign out"));
+    root.querySelector("input[name=code]").focus();
+  } catch (ex) { gate(h("h1", {}, "Two-step sign-in"), h("div", { class: "form-error" }, ex.message)); }
+}
+async function twoStepDialog() {
+  closeOverlays();
+  const dlg = h("div", { class: "dialog", role: "dialog", "aria-modal": "true", "aria-label": "Two-step sign-in" });
+  document.body.append(h("div", { class: "overlay center" }, dlg));
+  const close = h("button", { class: "btn", type: "button", onclick: closeOverlays }, "Close");
+  if (state.me.mfa_enabled) {
+    if (state.me.role === "super_admin") {
+      dlg.append(h("h2", {}, "Two-step sign-in is on"), h("p", {}, "Platform admins must keep it on. If you lose your phone, sign in with a recovery code, or ask another platform admin to reset it."), h("div", { class: "actions", style: "justify-content:flex-end" }, close));
+      return;
+    }
+    const err = h("div", { class: "form-error", hidden: true });
+    const form = h("form", { class: "field", style: "gap:14px" }, h("label", { class: "field" }, h("span", {}, "Your password"), h("input", { type: "password", name: "password", autocomplete: "current-password", required: true })), err);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault(); err.hidden = true;
+      try { await api("/api/auth/mfa/disable", { method: "POST", body: { password: form.elements.password.value } }); state.me.mfa_enabled = false; closeOverlays(); toast("Two-step sign-in is off."); render(); }
+      catch (ex) { err.textContent = ex.message; err.hidden = false; }
+    });
+    dlg.append(h("h2", {}, "Turn off two-step sign-in?"), h("p", {}, "Your account is then protected by the password alone."), form,
+      h("div", { class: "actions", style: "justify-content:flex-end" }, close, h("button", { class: "btn danger", type: "button", onclick: () => form.requestSubmit() }, "Turn off")));
+    return;
+  }
+  dlg.append(h("h2", {}, "Turn on two-step sign-in"), h("p", { class: "muted" }, "Loading…"));
+  try {
+    const body = await mfaSetupBody((codes) => { state.me.mfa_enabled = true; dlg.replaceChildren(...recoveryView(codes, () => { closeOverlays(); render(); })); });
+    dlg.replaceChildren(h("h2", {}, "Turn on two-step sign-in"), ...body, h("div", { class: "actions", style: "justify-content:flex-end" }, close));
+    dlg.querySelector("input[name=code]").focus();
+  } catch (ex) { dlg.replaceChildren(h("h2", {}, "Two-step sign-in"), h("div", { class: "form-error" }, ex.message), close); }
 }
 
 (async function boot() {
