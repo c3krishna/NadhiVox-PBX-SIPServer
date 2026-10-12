@@ -164,7 +164,7 @@ public :
 	        write_header_name("Via");
 
         	write_string("SIP/2.0/UDP ");
-	        out() << local_end_point;
+	        out() << advertise(local_end_point);
         	write_crlf();
 
 	        write_header_name("From");
@@ -222,7 +222,7 @@ public :
         	write_header_name("Via");
 
 	        write_string("SIP/2.0/UDP ");
-        	out() << local_end_point;
+        	out() << advertise(local_end_point);
 	        write_crlf();
 
         	write_header_name("From");
@@ -314,7 +314,7 @@ public :
 	                write_header_name("Via");
 	
         	        write_string("SIP/2.0/UDP ");
-	                out() << local_end_point;
+	                out() << advertise(local_end_point);
         	        write_crlf();
 
                 	write_header("Max-Forwards", "70");
@@ -342,7 +342,7 @@ public :
        	        	write_request_line("UPDATE", to_uri);
         		write_header_name("Via");
 		        write_string("SIP/2.0/UDP ");
-        		out() << local_end_point;
+        		out() << advertise(local_end_point);
 	        	write_string(";branch=z9hG4bK");
 	        	write_bytes(from_tag);
 		        write_string("dsnlq100");
@@ -376,7 +376,7 @@ public :
        	        	write_request_line("UPDATE", to_uri);
 	        	write_header_name("Via");
 	        	write_string("SIP/2.0/UDP ");
-		        out() << local_end_point;
+		        out() << advertise(local_end_point);
         		write_string(";branch=z9hG4bK");
 		        write_bytes(from_tag);
         		write_string("dsnlq100");
@@ -411,7 +411,7 @@ public :
                 	write_header_name("Via");
 
 	                write_string("SIP/2.0/UDP ");
-        	        out() << local_end_point;
+        	        out() << advertise(local_end_point);
                 	write_crlf();
 
 	                write_header("Max-Forwards", "70");
@@ -493,7 +493,7 @@ public :
         	write_header_name("Via");
 
 	        write_string("SIP/2.0/UDP ");
-	        out() << local_end_point;
+	        out() << advertise(local_end_point);
         	write_crlf();
 
 	        write_header("Max-Forwards", "70");
@@ -539,7 +539,7 @@ public :
 	        write_request_line("INVITE", to_uri);
         	write_header_name("Via");
 	        write_string("SIP/2.0/UDP ");
-        	out() << local_end_point;
+        	out() << advertise(local_end_point);
 	        write_string(";branch=z9hG4bK");
         	write_bytes(from_tag);
 	        write_string("dsnlq100");
@@ -604,7 +604,7 @@ public :
 		write_request_line("INVITE", to_uri);
 	        write_header_name("Via");
         	write_string("SIP/2.0/UDP ");
-	        out() << local_end_point;
+	        out() << advertise(local_end_point);
         	write_string(";branch=z9hG4bK");
 	        write_bytes(from_tag);
         	write_string("dsnlq100");
@@ -666,7 +666,7 @@ public :
         	write_header_name("Via");
 
 	        write_string("SIP/2.0/UDP ");
-        	out() << local_end_point;
+        	out() << advertise(local_end_point);
 		write_string(";branch=z9hG4bK");
 	        write_bytes(from_tag);
         	write_string("dsnlq100");
@@ -748,7 +748,7 @@ public :
 	        write_header_name("Via");
 
         	write_string("SIP/2.0/UDP ");
-	        out() << local_end_point;
+	        out() << advertise(local_end_point);
         	write_crlf();
 
 	        write_header("Max-Forwards", "70");
@@ -792,7 +792,7 @@ public :
 		// write_request_line("INVITE", header_invite);
 	       write_header_name("Via");
 	       write_string("SIP/2.0/UDP ");
-               out() << local_end_point;
+               out() << advertise(local_end_point);
 	       //write_string("10.0.53.50:5060;branch=z9hG4bK");
 		write_string(";branch=z9hG4bK");
 	        write_bytes(from_tag);
@@ -852,7 +852,7 @@ public :
         	write_request_line("INVITE", to_uri);
 		write_header_name("Via");
 	        write_string("SIP/2.0/UDP ");
-        	out() << local_end_point;
+        	out() << advertise(local_end_point);
 		write_string(";branch=z9hG4bK");
 	        write_bytes(from_tag);
         	write_string("dsnlq100");
@@ -913,7 +913,7 @@ public :
 
 
 	        write_string("SIP/2.0/UDP ");
-        	out() << local_end_point;
+        	out() << advertise(local_end_point);
 		write_string(";branch=z9hG4bK");
 	        write_bytes(from_tag);
         	write_string("dsnlq100");
@@ -1347,7 +1347,7 @@ public :
         write_header_name("Via");
 
         write_string("SIP/2.0/UDP ");
-        out() << local_end_point;
+        out() << advertise(local_end_point);
 	if( (SIP_GW_TYPE == TATA_SIP) || (SIP_GW_TYPE == VODAFONE_SIP) || (SIP_GW_TYPE == RELIANCE_SIP) || (SIP_GW_TYPE == AIRTEL_SIP) || (SIP_GW_TYPE == BSNL_SIP) )
 	{
 	        write_string(";branch=z9hG4bK");
@@ -1389,7 +1389,7 @@ public :
         	write_header_name("Via");
 
 	        write_string("SIP/2.0/UDP ");
-        	out() << local_end_point;
+        	out() << advertise(local_end_point);
 	        write_crlf();
 
         	write_header("Max-Forwards", "70");
@@ -1411,7 +1411,7 @@ public :
         	write_header_name("Via");
 
 	        write_string("SIP/2.0/UDP ");
-        	out() << local_end_point;
+        	out() << advertise(local_end_point);
 	        write_crlf();
 
         	write_header("Max-Forwards", "70");
@@ -1442,7 +1442,7 @@ public :
         write_header_name("Via");
 
         write_string("SIP/2.0/UDP ");
-        out() << local_end_point;
+        out() << advertise(local_end_point);
 	
 	if( (SIP_GW_TYPE == TATA_SIP) || (SIP_GW_TYPE == VODAFONE_SIP) || (SIP_GW_TYPE == AIRTEL_SIP))  
 	{

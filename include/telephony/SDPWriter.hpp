@@ -2,6 +2,7 @@
 #define __TELEPHONY_SDP_WRITER_HPP
 
 #include "telephony/BaseWriter.hpp"
+#include "telephony/AdvertisedAddress.hpp"
 
 namespace telephony {
 
@@ -71,7 +72,7 @@ public :
         if (!initial_param_)
             write_space();
         initial_param_ = false;
-        out() << ip_address;
+        out() << advertise(ip_address);   // public_ip under 1:1 NAT
         return *this;
     }
 

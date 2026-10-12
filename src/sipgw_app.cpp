@@ -304,6 +304,14 @@ static void destroy_bridge(sipgw::CallBridge::Pointer b) {
         app.bridge_by_sip.erase(b->sip_call_id());
 }
 
+// Browser-facing media socket. Under 1:1 NAT (public_ip set) it must bind the real interface address
+// local_sip_ip (local_media_ip is the internal hairpin address, e.g. 127.0.0.1); peers are told advertise(...).
+static std::string webrtc_media_bind_ip() {
+    if (!app.cfg.webrtc.media_ip.empty()) return app.cfg.webrtc.media_ip;
+    if (!app.cfg.public_ip.empty()) return app.cfg.local_sip_ip;
+    return app.cfg.local_media_ip.empty() ? app.cfg.local_sip_ip : app.cfg.local_media_ip;
+}
+
 static sipgw::CallBridge::Pointer alloc_bridge(uint64_t ws_conn) {
     if (!app.cfg.webrtc.present) return sipgw::CallBridge::Pointer();
     if (app.next_webrtc_port < (unsigned short)app.cfg.webrtc.rtp_port_start)
@@ -315,8 +323,7 @@ static sipgw::CallBridge::Pointer alloc_bridge(uint64_t ws_conn) {
     app.next_webrtc_port = (unsigned short)(app.next_webrtc_port + 2);
     unsigned short hport = app.next_hairpin_port++;
 
-    std::string bind_ip = app.cfg.local_media_ip.empty()
-                        ? app.cfg.local_sip_ip : app.cfg.local_media_ip;
+    std::string bind_ip = webrtc_media_bind_ip();
     sipgw::CallBridge::Pointer b =
         new sipgw::CallBridge(app.io, app.cfg.webrtc, bind_ip, wport, hport);
     if (!b->open()) return sipgw::CallBridge::Pointer();
@@ -373,7 +380,7 @@ static std::string dial_sip_peer(const IPAddress &peer_ip,
     called_s = called;
     caller_s = caller.empty() ? "sipgw" : caller;
     domain_s = domain;
-    host_s = app.cfg.local_sip_ip;
+    host_s = telephony::advertise(app.cfg.local_sip_ip);
 
     SIPURI remote_uri(misc::string_to_bytes(scheme),
                       misc::string_to_bytes(called_s),
@@ -1108,7 +1115,7 @@ static void pbx_send_mwi(const std::string &mailbox) {
     if (mailbox.empty() || !app.agent || !app.router) return;
     const sipgw::PbxExtension *e = app.store.find_by_extension(mailbox);
     if (!e) return;
-    std::string host = app.cfg.local_sip_ip;
+    std::string host = telephony::advertise(app.cfg.local_sip_ip);
     std::string domain = e->sip_domain.empty() ? std::string("worktual.tech") : e->sip_domain;
     std::string b = pbx_mwi_body(mailbox, domain);
     time_t now = time(NULL);
@@ -1749,8 +1756,7 @@ public:
             b->set_browser_call_id(bcid);
             app.bridge_by_sip[call_id] = b;
             app.bridge_by_browser[bcid] = b;
-            std::string pub = app.cfg.local_media_ip.empty()
-                            ? app.cfg.local_sip_ip : app.cfg.local_media_ip;
+            std::string pub = telephony::advertise(webrtc_media_bind_ip());
             std::string sdp = b->build_local_sdp(pub, false);
             std::string from_user = br_str(remote_uri.user);
             std::string from_host = br_str(remote_uri.host);
@@ -1973,7 +1979,7 @@ public:
         if (it != app.bridge_by_sip.end()) {
             sipgw::CallBridge::Pointer b = it->second;
             if (app.wss && b->ws_conn() != 0 && !b->browser_call_id().empty()) {
-                std::string host = app.cfg.local_sip_ip;
+                std::string host = telephony::advertise(app.cfg.local_sip_ip);
                 app.wss->send(b->ws_conn(),
                     build_ws_bye("sip:end@" + host,
                                  "<sip:gw@" + host + ">",
@@ -2075,7 +2081,7 @@ static bool on_subscribe(const SIPRequest &request, const ByteRange &raw,
     snprintf(extra, sizeof(extra),
              "Expires: %d\r\nAllow-Events: message-summary\r\n"
              "Contact: <sip:sipgw@%s:%u>\r\n",
-             expires, app.cfg.local_sip_ip.c_str(),
+             expires, telephony::advertise(app.cfg.local_sip_ip).c_str(),
              (unsigned)app.cfg.local_sip_port);
     response_out = build_sip_response(request, 200, "OK", extra, "", to_tag);
     std::cout << "\n[MWI] SUBSCRIBE mailbox=" << mailbox
@@ -2116,8 +2122,7 @@ static void handle_ws_invite(uint64_t conn_id, const std::string &msg,
     app.bridge_by_browser[browser_cid] = b;
 
     std::string to_tag = make_tag();
-    std::string pub = app.cfg.local_media_ip.empty()
-                    ? app.cfg.local_sip_ip : app.cfg.local_media_ip;
+    std::string pub = telephony::advertise(webrtc_media_bind_ip());
     std::string answer = b->build_local_sdp(pub, true);
     std::string contact = "Contact: <sip:gw@" + pub + ":" +
         u16_str(app.cfg.local_sip_port) + ";transport=ws>\r\n";
@@ -2203,7 +2208,7 @@ static void handle_ws_response(uint64_t conn_id, const std::string &msg) {
     if (code >= 200 && code < 300) {
         std::string body = extract_body(msg);
         if (!body.empty()) b->apply_remote_sdp(body);
-        std::string host = app.cfg.local_sip_ip;
+        std::string host = telephony::advertise(app.cfg.local_sip_ip);
         app.wss->send(conn_id, build_ws_ack("sip:agent@" + host,
             raw_hdr(msg, "From"), raw_hdr(msg, "To"), cid, host));
         if (b->direction() == sipgw::CallBridge::CARRIER_ORIGINATED &&
@@ -2367,7 +2372,7 @@ static void pbx_qualify_tick() {
                 IPAddress ip;
                 if (!resolve_host(t[j].host, ip)) continue;
                 std::ostringstream os;
-                std::string host = app.cfg.local_sip_ip;
+                std::string host = telephony::advertise(app.cfg.local_sip_ip);
                 os << "OPTIONS " << t[j].uri() << " SIP/2.0\r\n"
                    << "Via: SIP/2.0/UDP " << host << ":" << app.cfg.local_sip_port
                    << ";branch=z9hG4bK" << make_tag() << ";rport\r\n"
@@ -2527,6 +2532,12 @@ int main(int argc, char *argv[]) {
     }
 
 
+    telephony::AdvertisedAddress::instance().bind_ip = app.cfg.local_sip_ip;
+    telephony::AdvertisedAddress::instance().public_ip = app.cfg.public_ip;
+    if (telephony::AdvertisedAddress::instance().active())
+        std::cout << "\n[NAT] binding " << app.cfg.local_sip_ip << ", advertising public_ip "
+                  << app.cfg.public_ip << " in SIP / SDP" << std::flush;
+
     IPAddress sip_ip, media_ip;
     IPAddress::parse_string(app.cfg.local_sip_ip, sip_ip);
     IPAddress::parse_string(app.cfg.local_media_ip.empty()
@@ -2538,7 +2549,7 @@ int main(int argc, char *argv[]) {
                              media_ip,
                              app.cfg.providers.empty() ? ""
                                  : app.cfg.providers[0].pivot_number);
-    local_ip = app.cfg.local_sip_ip;
+    local_ip = telephony::advertise(app.cfg.local_sip_ip);   // header-only (Contact)
     g_callback.agent = app.agent;
     app.agent->set_register_handler(&on_register);
     app.agent->set_subscribe_handler(&on_subscribe);

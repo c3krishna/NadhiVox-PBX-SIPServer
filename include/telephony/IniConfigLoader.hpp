@@ -175,6 +175,7 @@ private:
         out.local_sip_ip   = get(g, "local_sip_ip");
         out.local_sip_port = (unsigned short)getu(g, "local_sip_port", 5060);
         out.local_media_ip = get(g, "local_media_ip", out.local_sip_ip);
+        out.public_ip      = get(g, "public_ip");
         out.channel_offset = getu(g, "channel_offset", 0);
         out.capacity       = getu(g, "capacity", 100);
         out.sip_gw_type    = (int)getu(g, "sip_gw_type", 5); // legacy default AIRTEL
@@ -432,6 +433,7 @@ private:
         WebRTCConfig &cfg = out.webrtc;
         cfg.present         = true;
         cfg.ws_listen_ip    = get(w, "ws_listen_ip", "0.0.0.0");
+        cfg.media_ip        = get(w, "media_ip");
         cfg.ws_listen_port  = (unsigned short)getu(w, "ws_listen_port", 8089);
         cfg.tls_cert_path   = get(w, "tls_cert_path");
         cfg.tls_key_path    = get(w, "tls_key_path");

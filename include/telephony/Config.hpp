@@ -48,6 +48,7 @@ struct ServiceProviderConfig {
 struct WebRTCConfig {
     bool         present;
     std::string  ws_listen_ip;
+    std::string  media_ip;      // browser-facing media bind (empty: local_sip_ip when public_ip is set, else local_media_ip)
     unsigned short ws_listen_port;
     std::string  tls_cert_path, tls_key_path;
     std::string  dtls_cert_path, dtls_key_path;
@@ -118,6 +119,7 @@ struct Config {
     std::string   local_sip_ip;
     unsigned short local_sip_port;
     std::string   local_media_ip;
+    std::string   public_ip;        // 1:1 NAT: address written into SIP/SDP instead of local_sip_ip (empty = none)
     unsigned int  channel_offset;
     unsigned int  capacity;
     int           sip_gw_type;

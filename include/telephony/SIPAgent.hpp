@@ -2483,7 +2483,7 @@ string int2hex(unsigned int val, bool lowercase)
         SIPError err;
         std::string user = bytes_to_string(local_uri_.user);
         if (user.empty()) user = "gw";
-        std::string host = local_end_point_.ip_address().to_string();
+        std::string host = advertise(local_end_point_.ip_address().to_string());
         if (host.empty() || host == "0.0.0.0") host = local_ip;
         unsigned short p = local_end_point_.port();
         if (p == 0) p = 5060;
