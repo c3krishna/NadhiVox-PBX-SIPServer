@@ -197,6 +197,25 @@ public:
 
     size_t binding_count() const { return bindings_.size(); }
 
+    // A browser's WebSocket closed (tab closed, signed out, network gone): its binding goes now instead of at expiry,
+    // so the extension shows offline at once. The socket is identified by its source address.
+    size_t remove_bindings_from(const std::string &aor, const std::string &ip, unsigned short port) {
+        size_t n = 0;
+        std::pair<BindingMap::iterator, BindingMap::iterator> range = bindings_.equal_range(aor);
+        for (BindingMap::iterator it = range.first; it != range.second;) {
+            if ((it->second.transport == "WSS" || it->second.transport == "WS") &&
+                it->second.source_ip == ip && it->second.source_port == port) {
+                Binding gone = it->second;
+                bindings_.erase(it++);
+                ++n;
+                if (on_binding_change_) on_binding_change_(aor, gone, true);
+            } else {
+                ++it;
+            }
+        }
+        return n;
+    }
+
     RegisterResult process_register(
         const telephony::SIPRequest &req,
         const std::string &raw_authorization,
@@ -401,6 +420,7 @@ private:
     void remove_bindings(const std::string &aor) {
         bindings_.erase(aor);
     }
+
 
     std::string build_challenge(const telephony::SIPRequest &req,
                                 const std::string &realm) {

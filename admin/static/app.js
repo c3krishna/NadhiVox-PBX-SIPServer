@@ -274,7 +274,7 @@ const RENDER = {
     };
     const fwd = (r) => [["always", r.cf_unconditional], ["busy", r.cf_busy], ["no answer", r.cf_no_answer], ["offline", r.cf_unreachable]].filter((x) => x[1]).map((x) => `${x[0]} → ${x[1]}`).join(", ");
     return [
-      pageHead("Extensions", "Phones, softphones and webmail users. Changes reach the PBX within 10 seconds.", h("button", { class: "btn primary", onclick: create }, "New extension")),
+      pageHead("Extensions", "Phones, softphones and webmail users. Status updates by itself every 10 seconds; changes reach the PBX within 10 seconds.", h("button", { class: "btn primary", onclick: create }, "New extension")),
       card(null, table([
         { label: "Extension", render: (r) => h("b", {}, r.extension) }, { label: "Name", render: (r) => r.display_name || "—" },
         { label: "Mailbox", render: (r) => r.email || h("span", { class: "muted" }, "—") }, tenantCol(),
@@ -669,6 +669,22 @@ async function render() {
     if (seq === renderSeq && state.me) content.replaceChildren(h("div", { class: "card" }, h("div", { class: "empty" }, h("b", {}, "This page could not load"), e.message)));
   }
 }
+
+// pages with live state refresh themselves (registrations change when people sign in or close webmail); never while a
+// form / dialog is open or the tab is hidden
+const LIVE_PAGES = new Set(["overview", "extensions", "live"]);
+async function refreshContent() {
+  if (!state.me || document.hidden || document.querySelector(".overlay") || !LIVE_PAGES.has(state.page)) return;
+  const content = document.getElementById("content");
+  if (!content) return;
+  const seq = renderSeq, page = state.page;
+  try {
+    const parts = await RENDER[page]();
+    if (seq === renderSeq && state.page === page && !document.querySelector(".overlay")) content.replaceChildren(...parts.flat().filter(Boolean));
+  } catch { /* keep what is shown; the next tick tries again */ }
+}
+setInterval(refreshContent, 10000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshContent(); });
 
 /* ---------- sign-in ---------- */
 function gate(...children) { root.replaceChildren(h("div", { class: "gate" }, h("div", { class: "gate-card" }, h("div", { class: "brand" }, h("span", { class: "brand-mark" }, "N"), "NadhiVox PBX"), children))); }

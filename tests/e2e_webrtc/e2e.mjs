@@ -63,6 +63,10 @@ ok("caller connected after the answer", aout.some((e) => e.startsWith("confirmed
 const ain = await bytesIn(a.page, "out"), bin = await bytesIn(b.page, "in");
 ok("caller receives audio", ain > 1000, ain);
 ok("callee receives audio", bin > 1000, bin);
+// the browser only confirms the call when the gateway's ACK reaches it; without, it hangs up after 32 s ("No ACK")
+await sleep(38000);
+aout = await get(a.page, "out"); bev = await get(b.page, "ev");
+ok("call still up after 40 s (callee got the ACK)", !aout.some((e) => e.startsWith("ended")) && bev.includes("in-confirmed") && !bev.some((e) => e.startsWith("in-ended")), JSON.stringify({ aout, bev }));
 await a.page.evaluate(() => window.osess.terminate());
 await sleep(2000);
 bev = await get(b.page, "ev");
@@ -94,6 +98,19 @@ const c = await phone("1003", false);
 await call(c.page, "1002"); await sleep(3000);
 const cout = await get(c.page, "out");
 ok("unregistered connection is refused (403)", cout.some((e) => e.startsWith("failed") && e.includes("403")) || cout.some((e) => e.startsWith("failed")), JSON.stringify(cout));
+
+// a closed browser is unregistered at once: calling it fails fast instead of ringing nobody
+await b.page.close();
+await sleep(1500);
+// optional: BINDINGS_CMD prints the extensions registered in the PBX database, one per line
+if (process.env.BINDINGS_CMD) {
+  const { execSync } = await import("child_process");
+  const rows = execSync(process.env.BINDINGS_CMD).toString().trim().split("\n").filter(Boolean);
+  ok("the closed browser's registration is gone from the PBX database", !rows.includes("1002"), JSON.stringify(rows));
+}
+await call(a.page, "1002"); await sleep(4000);
+aout = await get(a.page, "out");
+ok("closed browser is unregistered at once (call fails, nobody rings)", aout.some((e) => e.startsWith("failed")), JSON.stringify(aout));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 await browser.close(); srv.close();

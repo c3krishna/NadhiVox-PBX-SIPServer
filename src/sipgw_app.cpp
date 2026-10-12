@@ -230,6 +230,7 @@ struct App {
     std::map<std::string, MwiSub> mwi_sub;
 
     std::map<uint64_t, std::string> ws_conn_aor;
+    std::map<uint64_t, std::pair<std::string, unsigned short> > ws_conn_src;   // socket -> source of its REGISTER
     // Browser INVITEs still waiting for their final response (keyed by the browser's Call-ID). The browser hears
     // 180 when the far end rings and 200 + SDP only when it answers; a failure is relayed with its SIP code.
     struct WsPendingInvite {
@@ -2462,13 +2463,19 @@ static void handle_ws_response(uint64_t conn_id, const std::string &msg) {
         std::string body = extract_body(msg);
         if (!body.empty()) b->apply_remote_sdp(body);
         std::string host = telephony::advertise(app.cfg.local_sip_ip);
-        app.wss->send(conn_id, build_ws_ack("sip:agent@" + host,
-            raw_hdr(msg, "From"), raw_hdr(msg, "To"), cid, host));
-        if (dlg != app.ws_dialog.end()) {
-            dlg->second.to = raw_hdr(msg, "To");
+        // The ACK goes to the Contact of the 200 (RFC 3261 13.2.2.4). A browser (JsSIP) silently drops an ACK whose
+        // Request-URI is not its own Contact / AOR - it then ends the call after 32 s with "No ACK".
+        std::string ack_ruri = "sip:agent@" + host;
+        {
             std::string ct = raw_hdr(msg, "Contact");
             size_t lt = ct.find('<'), gt = ct.find('>');
-            if (lt != std::string::npos && gt != std::string::npos && gt > lt) dlg->second.ruri = ct.substr(lt + 1, gt - lt - 1);
+            if (lt != std::string::npos && gt != std::string::npos && gt > lt) ack_ruri = ct.substr(lt + 1, gt - lt - 1);
+            else if (!ct.empty()) ack_ruri = ct.substr(0, ct.find(';'));
+        }
+        app.wss->send(conn_id, build_ws_ack(ack_ruri, raw_hdr(msg, "From"), raw_hdr(msg, "To"), cid, host));
+        if (dlg != app.ws_dialog.end()) {
+            dlg->second.to = raw_hdr(msg, "To");
+            dlg->second.ruri = ack_ruri;
             dlg->second.answered = true;
         }
         if (!peer.empty()) {
@@ -2519,9 +2526,11 @@ static void on_ws_message(uint64_t conn_id, const std::string &msg,
             std::string expires = sipgw::raw_header_value(msg, "Expires");
             if (expires == "0") {
                 app.ws_conn_aor.erase(conn_id);
+                app.ws_conn_src.erase(conn_id);
                 app.aor_ws_conn.erase(aor);
             } else {
                 app.ws_conn_aor[conn_id] = aor;
+                app.ws_conn_src[conn_id] = std::make_pair(ip, port);
                 app.aor_ws_conn[aor] = conn_id;
             }
         }
@@ -2555,7 +2564,15 @@ static void on_ws_message(uint64_t conn_id, const std::string &msg,
 static void on_ws_close(uint64_t conn_id) {
     std::map<uint64_t, std::string>::iterator it = app.ws_conn_aor.find(conn_id);
     if (it != app.ws_conn_aor.end()) {
-        app.aor_ws_conn.erase(it->second);
+        // the browser is gone: drop its registration now (offline in the admin, calls go to forwarding / voicemail)
+        std::map<uint64_t, std::pair<std::string, unsigned short> >::iterator src = app.ws_conn_src.find(conn_id);
+        if (src != app.ws_conn_src.end()) {
+            size_t n = app.registrar->remove_bindings_from(it->second, src->second.first, src->second.second);
+            if (n) std::cout << "\n[REGISTRAR] " << it->second << " browser socket closed -> unregistered" << std::flush;
+            app.ws_conn_src.erase(src);
+        }
+        std::map<std::string, uint64_t>::iterator back = app.aor_ws_conn.find(it->second);
+        if (back != app.aor_ws_conn.end() && back->second == conn_id) app.aor_ws_conn.erase(back);
         app.ws_conn_aor.erase(it);
     }
     std::vector<sipgw::CallBridge::Pointer> doomed;
