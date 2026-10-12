@@ -1,0 +1,11 @@
+{
+  "name": "sipgw-e2e-webrtc",
+  "private": true,
+  "type": "module",
+  "description": "Two Chromium tabs with JsSIP: browser -> PBX -> browser calls (ring, answer, audio both ways, decline, offline, cancel, unregistered).",
+  "scripts": {
+    "bundle": "esbuild entry.js --bundle --format=iife --outfile=jssip.bundle.js",
+    "test": "node e2e.mjs"
+  },
+  "devDependencies": { "esbuild": "0.24.0", "jssip": "3.10.10", "playwright-core": "1.48.2" }
+}

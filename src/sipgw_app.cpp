@@ -230,6 +230,28 @@ struct App {
     std::map<std::string, MwiSub> mwi_sub;
 
     std::map<uint64_t, std::string> ws_conn_aor;
+    // Browser INVITEs still waiting for their final response (keyed by the browser's Call-ID). The browser hears
+    // 180 when the far end rings and 200 + SDP only when it answers; a failure is relayed with its SIP code.
+    struct WsPendingInvite {
+        uint64_t conn_id;
+        std::string raw;        // the INVITE as received (re-parsed to build each response)
+        std::string to_tag, contact, answer_sdp;
+        bool ringing;
+    };
+    std::map<std::string, WsPendingInvite> ws_pending;
+    // In-dialog details of each browser leg, so the gateway can send it BYE / CANCEL, and the browser leg it is
+    // bridged to (browser <-> browser calls between extensions, media relayed bridge to bridge on loopback).
+    struct WsDialog {
+        uint64_t conn_id;
+        bool uac;               // true: we sent the INVITE (callee leg); false: the browser did (caller leg)
+        std::string ruri;       // remote target for in-dialog requests
+        std::string from, to;   // header values for requests WE send (our tag in From, theirs in To)
+        std::string branch;     // our INVITE's Via branch (CANCEL must reuse it)
+        std::string invite_to;  // To of our INVITE (no tag), for CANCEL
+        std::string peer;       // browser Call-ID of the other leg
+        bool answered;
+    };
+    std::map<std::string, WsDialog> ws_dialog;
     std::map<std::string, uint64_t> aor_ws_conn;
     unsigned short next_webrtc_port;
     unsigned short next_hairpin_port;
@@ -302,6 +324,107 @@ static void destroy_bridge(sipgw::CallBridge::Pointer b) {
         app.bridge_by_browser.erase(b->browser_call_id());
     if (!b->sip_call_id().empty())
         app.bridge_by_sip.erase(b->sip_call_id());
+}
+
+static std::string pending_browser_cid(const std::string &sip_call_id) {
+    std::map<std::string, sipgw::CallBridge::Pointer>::iterator it = app.bridge_by_sip.find(sip_call_id);
+    if (it == app.bridge_by_sip.end()) return std::string();
+    std::string bcid = it->second->browser_call_id();
+    return app.ws_pending.count(bcid) ? bcid : std::string();
+}
+
+static const char *sip_reason(int code) {
+    switch (code) {
+    case 180: return "Ringing";
+    case 183: return "Session Progress";
+    case 200: return "OK";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 408: return "Request Timeout";
+    case 480: return "Temporarily Unavailable";
+    case 486: return "Busy Here";
+    case 487: return "Request Terminated";
+    case 488: return "Not Acceptable Here";
+    case 500: return "Server Internal Error";
+    case 503: return "Service Unavailable";
+    case 600: return "Busy Everywhere";
+    case 603: return "Decline";
+    default:  return code >= 600 ? "Global Failure" : code >= 500 ? "Server Error" : "Request Failed";
+    }
+}
+
+// Answer a held browser INVITE: provisional (1xx) keeps it pending, a final code (>= 200) completes it.
+static void ws_pending_reply(const std::string &browser_cid, int code) {
+    std::map<std::string, App::WsPendingInvite>::iterator it = app.ws_pending.find(browser_cid);
+    if (it == app.ws_pending.end()) return;
+    App::WsPendingInvite &pi = it->second;
+    if (code < 200 && pi.ringing) return;
+    SIPRequest req; SIPError err;
+    if (app.wss && parse_sip_request(misc::string_to_bytes(pi.raw), req, err)) {
+        bool ok = (code == 200);
+        app.wss->send(pi.conn_id, build_sip_response(req, code, sip_reason(code),
+            ok ? pi.contact : std::string(), ok ? pi.answer_sdp : std::string(), pi.to_tag));
+    }
+    if (code < 200) pi.ringing = true;
+    else app.ws_pending.erase(it);
+    if (code == 200) {
+        std::map<std::string, App::WsDialog>::iterator d = app.ws_dialog.find(browser_cid);
+        if (d != app.ws_dialog.end()) d->second.answered = true;
+    }
+}
+
+static void ws_send_in_dialog(const std::string &bcid, const char *method, const std::string &branch, int cseq) {
+    std::map<std::string, App::WsDialog>::iterator it = app.ws_dialog.find(bcid);
+    if (it == app.ws_dialog.end() || !app.wss) return;
+    const App::WsDialog &d = it->second;
+    std::string host = telephony::advertise(app.cfg.local_sip_ip);
+    bool cancel = (std::string(method) == "CANCEL");
+    std::ostringstream os;
+    os << method << " " << d.ruri << " SIP/2.0\r\n"
+       << "Via: SIP/2.0/WSS " << host << ";branch=" << (branch.empty() ? "z9hG4bK" + make_tag() : branch) << "\r\n"
+       << "Max-Forwards: 70\r\n"
+       << "From: " << d.from << "\r\n"
+       << "To: " << (cancel ? d.invite_to : d.to) << "\r\n"
+       << "Call-ID: " << bcid << "\r\n"
+       << "CSeq: " << cseq << " " << method << "\r\n"
+       << "Content-Length: 0\r\n\r\n";
+    app.wss->send(d.conn_id, os.str());
+}
+
+// End one browser leg from the gateway side: a held caller INVITE gets `code`, an unanswered callee INVITE a
+// CANCEL, an answered leg a BYE. The bridge and dialog are dropped.
+static void ws_end_leg(const std::string &bcid, int code) {
+    if (app.ws_pending.count(bcid)) ws_pending_reply(bcid, code);
+    std::map<std::string, App::WsDialog>::iterator it = app.ws_dialog.find(bcid);
+    if (it != app.ws_dialog.end()) {
+        if (it->second.answered) ws_send_in_dialog(bcid, "BYE", "", 2);
+        else if (it->second.uac) ws_send_in_dialog(bcid, "CANCEL", it->second.branch, 1);
+        app.ws_dialog.erase(bcid);
+    }
+    std::map<std::string, sipgw::CallBridge::Pointer>::iterator b = app.bridge_by_browser.find(bcid);
+    if (b != app.bridge_by_browser.end()) destroy_bridge(b->second);
+}
+
+// The browser leg `bcid` is gone (BYE / CANCEL / error / socket closed): end the leg it was bridged to.
+static void ws_end_peer_of(const std::string &bcid, int code) {
+    std::map<std::string, App::WsDialog>::iterator it = app.ws_dialog.find(bcid);
+    if (it == app.ws_dialog.end()) return;
+    std::string peer = it->second.peer;
+    app.ws_dialog.erase(it);
+    if (!peer.empty()) ws_end_leg(peer, code);
+}
+
+// SIP final code for a call that ended before it was answered
+static int code_for_cause(const std::string &cause, const std::string &text) {
+    std::string t = cause + " " + text;
+    for (size_t i = 0; i + 3 <= t.size(); ++i) {
+        if (isdigit((unsigned char)t[i]) && isdigit((unsigned char)t[i + 1]) && isdigit((unsigned char)t[i + 2]) &&
+            (i == 0 || !isdigit((unsigned char)t[i - 1])) && (i + 3 == t.size() || !isdigit((unsigned char)t[i + 3]))) {
+            int c = atoi(t.substr(i, 3).c_str());
+            if (c >= 400 && c < 700) return c;
+        }
+    }
+    return 480;
 }
 
 // Browser-facing media socket. Under 1:1 NAT (public_ip set) it must bind the real interface address
@@ -1821,6 +1944,10 @@ public:
     virtual void proceeding_status(const std::string &call_id, uint32_t code) {
         std::cout << "\n[CALL] proceeding " << call_id << " code=" << code
                   << std::flush;
+        if (code == 180 || code == 183) {
+            std::string bcid = pending_browser_cid(call_id);
+            if (!bcid.empty()) ws_pending_reply(bcid, 180);
+        }
         if (pbx_handle_failure_code(call_id, code)) return;
     }
     virtual void reinvite_response_status(const std::string &call_id,
@@ -1832,6 +1959,10 @@ public:
                                       uint32_t code, const ByteRange &reason) {
         std::cout << "\n[CALL] outgoing " << call_id << " code=" << code
                   << " " << br_str(reason) << std::flush;
+        if (code >= 400) {
+            std::string bcid = pending_browser_cid(call_id);
+            if (!bcid.empty()) ws_pending_reply(bcid, (int)code);
+        }
         // Failure on outbound B2B leg → try call forwarding, else tear down
         if (code >= 400) {
             if (pbx_handle_failure_code(call_id, code)) return;
@@ -1857,6 +1988,8 @@ public:
             EndPoint inj = agent->app_inject_rtp_end_point(call_id);
             if (inj.port() != 0) wit->second->set_inject_target(inj);
             wit->second->set_answered(true);
+            if (app.ws_pending.count(wit->second->browser_call_id()))
+                ws_pending_reply(wit->second->browser_call_id(), 200);
         }
 
         // B2BUA: when outbound answers, accept inbound and cross-connect RTP
@@ -1978,7 +2111,9 @@ public:
             app.bridge_by_sip.find(call_id);
         if (it != app.bridge_by_sip.end()) {
             sipgw::CallBridge::Pointer b = it->second;
-            if (app.wss && b->ws_conn() != 0 && !b->browser_call_id().empty()) {
+            if (app.ws_pending.count(b->browser_call_id()) || app.ws_dialog.count(b->browser_call_id())) {
+                ws_end_leg(b->browser_call_id(), code_for_cause(cause, reason));
+            } else if (app.wss && b->ws_conn() != 0 && !b->browser_call_id().empty()) {
                 std::string host = telephony::advertise(app.cfg.local_sip_ip);
                 app.wss->send(b->ws_conn(),
                     build_ws_bye("sip:end@" + host,
@@ -2103,6 +2238,20 @@ static void on_register_outcome(const std::string &call_id,
 // ---- Optional WebRTC (browser) path --------------------------------------
 static void handle_ws_invite(uint64_t conn_id, const std::string &msg,
                              const SIPRequest &request) {
+    // Only a connection that has registered may place calls, and it calls as the extension it registered:
+    // the From header of a browser INVITE is not trusted (no digest challenge on this path).
+    std::map<uint64_t, std::string>::iterator rit = app.ws_conn_aor.find(conn_id);
+    if (rit == app.ws_conn_aor.end()) {
+        app.wss->send(conn_id,
+            build_sip_response(request, 403, "Forbidden", "", "", ""));
+        std::cerr << "\n[WebRTC] INVITE on an unregistered connection refused" << std::flush;
+        return;
+    }
+    std::string reg_aor = rit->second;
+    size_t at = reg_aor.find('@');
+    std::string caller = reg_aor.substr(0, at);
+    std::string caller_domain = at == std::string::npos ? std::string() : reg_aor.substr(at + 1);
+
     std::string body = extract_body(msg);
     if (body.empty()) {
         app.wss->send(conn_id,
@@ -2121,47 +2270,138 @@ static void handle_ws_invite(uint64_t conn_id, const std::string &msg,
     b->set_browser_call_id(browser_cid);
     app.bridge_by_browser[browser_cid] = b;
 
-    std::string to_tag = make_tag();
     std::string pub = telephony::advertise(webrtc_media_bind_ip());
-    std::string answer = b->build_local_sdp(pub, true);
-    std::string contact = "Contact: <sip:gw@" + pub + ":" +
+    App::WsPendingInvite pi;
+    pi.conn_id = conn_id;
+    pi.raw = msg;
+    pi.to_tag = make_tag();
+    pi.answer_sdp = b->build_local_sdp(pub, true);
+    pi.contact = "Contact: <sip:gw@" + pub + ":" +
         u16_str(app.cfg.local_sip_port) + ";transport=ws>\r\n";
+    pi.ringing = false;
+    app.ws_pending[browser_cid] = pi;
     app.wss->send(conn_id, build_sip_response(request, 100, "Trying", "", "", ""));
-    app.wss->send(conn_id,
-        build_sip_response(request, 200, "OK", contact, answer, to_tag));
 
-    // Prefer dialing application/SBC by called number; fall back to provider
     std::string called = br_str(request.target_uri.user);
     if (called.empty()) called = br_str(request.tagged_to.uri.user);
-    std::string caller = br_str(request.tagged_from.uri.user);
-    if (caller.empty()) caller = "anonymous";
-
-    sipgw::RouteDecision route =
-        sipgw::select_route(app.cfg, called, "application");
-    if (!route.ok)
-        route = sipgw::select_route(app.cfg, called, "provider");
-    if (!route.ok) {
-        std::cerr << "\n[WebRTC] no SIP peer to dial for " << called << std::flush;
-        return;
-    }
 
     IPAddress peer_ip; unsigned short peer_port = 5060; std::string domain;
-    bool to_app = (route.kind == "application");
-    if (to_app) {
-        if (!peer_from_application(*route.app, peer_ip, peer_port, domain))
+    std::string via;
+    // the caller's own dialog (we are its UAS): needed to send it BYE later
+    {
+        App::WsDialog d;
+        d.conn_id = conn_id;
+        d.uac = false;
+        std::string ct = raw_hdr(msg, "Contact");
+        size_t lt = ct.find('<'), gt = ct.find('>');
+        d.ruri = (lt != std::string::npos && gt != std::string::npos && gt > lt) ? ct.substr(lt + 1, gt - lt - 1)
+                                                                                   : ("sip:" + caller + "@" + caller_domain);
+        d.from = raw_hdr(msg, "To") + ";tag=" + pi.to_tag;
+        d.to = raw_hdr(msg, "From");
+        d.answered = false;
+        app.ws_dialog[browser_cid] = d;
+    }
+
+    sipgw::RouteResult rr;
+    if (app.router && app.store.loaded()) rr = app.router->route(called, caller_domain, caller);
+    if (rr.kind == sipgw::RouteResult::EXTENSION || rr.kind == sipgw::RouteResult::EXTENSION_OFFLINE) {
+        std::string aor = rr.extension ? rr.extension->extension + "@" + rr.extension->sip_domain
+                                       : called + "@" + caller_domain;
+        std::map<std::string, uint64_t>::iterator wit = app.aor_ws_conn.find(aor);
+        if (wit != app.aor_ws_conn.end() && app.cfg.webrtc.present) {
+            // browser -> browser: a second bridge toward the callee's socket; media bridge <-> bridge on loopback
+            sipgw::CallBridge::Pointer cb = alloc_bridge(wit->second);
+            if (!cb) { ws_pending_reply(browser_cid, 503); ws_end_leg(browser_cid, 503); return; }
+            cb->set_direction(sipgw::CallBridge::CARRIER_ORIGINATED);
+            std::string ccid = "wrtc-" + make_tag() + make_tag();
+            cb->set_browser_call_id(ccid);
+            app.bridge_by_browser[ccid] = cb;
+            b->set_inject_target(cb->hairpin_end_point());
+            cb->set_inject_target(b->hairpin_end_point());
+
+            std::string host = telephony::advertise(app.cfg.local_sip_ip);
+            std::string cdom = rr.extension ? rr.extension->sip_domain : caller_domain;
+            std::string from_tag = make_tag();
+            App::WsDialog d;
+            d.conn_id = wit->second;
+            d.uac = true;
+            d.ruri = "sip:" + called + "@" + cdom;
+            d.from = "<sip:" + caller + "@" + caller_domain + ">;tag=" + from_tag;
+            d.invite_to = "<sip:" + called + "@" + cdom + ">";
+            d.to = d.invite_to;
+            d.branch = "z9hG4bK" + make_tag();
+            d.peer = browser_cid;
+            d.answered = false;
+            app.ws_dialog[ccid] = d;
+            app.ws_dialog[browser_cid].peer = ccid;
+
+            std::string sdp = cb->build_local_sdp(pub, false);
+            std::ostringstream os;
+            os << "INVITE " << d.ruri << " SIP/2.0\r\n"
+               << "Via: SIP/2.0/WSS " << host << ";branch=" << d.branch << ";rport\r\n"
+               << "Max-Forwards: 70\r\n"
+               << "From: " << d.from << "\r\n"
+               << "To: " << d.invite_to << "\r\n"
+               << "Call-ID: " << ccid << "\r\n"
+               << "CSeq: 1 INVITE\r\n"
+               << "Contact: <sip:" << caller << "@" << host << ":" << app.cfg.local_sip_port << ";transport=ws>\r\n"
+               << "Content-Type: application/sdp\r\n"
+               << "Content-Length: " << sdp.size() << "\r\n\r\n" << sdp;
+            app.wss->send(wit->second, os.str());
+            std::cout << "\n[WebRTC] browser " << reg_aor << " -> browser " << aor
+                      << " (" << browser_cid << " <-> " << ccid << ")" << std::flush;
             return;
+        }
+        // a desk phone / softphone over UDP: dial its registered contact
+        const sipgw::ContactTarget *t = NULL;
+        for (size_t i = 0; i < rr.targets.size(); ++i)
+            if (!rr.targets[i].is_webrtc()) { t = &rr.targets[i]; break; }
+        if (!t || !resolve_host(t->host, peer_ip)) {
+            std::cout << "\n[WebRTC] browser " << reg_aor << " -> " << aor << ": not reachable" << std::flush;
+            ws_end_leg(browser_cid, 480);
+            return;
+        }
+        peer_port = t->port;
+        domain = t->host;
+        called = t->user.empty() ? called : t->user;
+        via = "extension " + aor;
+    } else if (rr.kind != sipgw::RouteResult::NONE) {
+        // DIDs, IVR, queues, voicebots from a browser are not wired yet
+        std::cout << "\n[WebRTC] browser " << reg_aor << " -> " << called << ": PBX route kind "
+                  << (int)rr.kind << " not supported from browsers" << std::flush;
+        ws_end_leg(browser_cid, 404);
+        return;
     } else {
-        if (!peer_from_provider(*route.provider, peer_ip, peer_port, domain))
+        // no PBX route: application / SBC by called number, else provider
+        sipgw::RouteDecision route =
+            sipgw::select_route(app.cfg, called, "application");
+        if (!route.ok)
+            route = sipgw::select_route(app.cfg, called, "provider");
+        bool routed = route.ok;
+        if (routed) {
+            routed = (route.kind == "application")
+                ? peer_from_application(*route.app, peer_ip, peer_port, domain)
+                : peer_from_provider(*route.provider, peer_ip, peer_port, domain);
+        }
+        if (!routed) {
+            std::cerr << "\n[WebRTC] no SIP peer to dial for " << called << std::flush;
+            ws_end_leg(browser_cid, 404);
             return;
+        }
+        via = route.kind + ":" + route.name;
     }
 
     std::string sip_cid = dial_sip_peer(peer_ip, peer_port, domain,
                                         called, caller, b->hairpin_end_point());
+    if (sip_cid.empty()) {
+        ws_end_leg(browser_cid, 503);
+        return;
+    }
     b->set_sip_call_id(sip_cid);
     app.bridge_by_sip[sip_cid] = b;
     EndPoint inj = app.agent->app_inject_rtp_end_point(sip_cid);
     if (inj.port() != 0) b->set_inject_target(inj);
-    std::cout << "\n[WebRTC] browser -> " << route.kind << ":" << route.name
+    std::cout << "\n[WebRTC] browser " << reg_aor << " -> " << called << " via " << via
               << " call_id=" << sip_cid << std::flush;
 }
 
@@ -2190,6 +2430,7 @@ static void handle_ws_ack_or_bye(uint64_t conn_id, const std::string &msg,
         app.wss->send(conn_id, build_sip_response(request, 200, "OK", "", "", ""));
         if (!b->sip_call_id().empty()) app.agent->end_call(b->sip_call_id());
         destroy_bridge(b);
+        ws_end_peer_of(cid, 480);
     }
 }
 
@@ -2200,17 +2441,37 @@ static void handle_ws_response(uint64_t conn_id, const std::string &msg) {
     int code = atoi(msg.substr(sp1 + 1, sp2 - sp1 - 1).c_str());
     std::string cid = raw_hdr(msg, "Call-ID");
     if (cid.empty()) cid = raw_hdr(msg, "Call-Id");
+    if (raw_hdr(msg, "CSeq").find("INVITE") == std::string::npos) return;   // 200 to our BYE / CANCEL
     std::map<std::string, sipgw::CallBridge::Pointer>::iterator it =
         app.bridge_by_browser.find(cid);
     if (it == app.bridge_by_browser.end()) return;
     sipgw::CallBridge::Pointer b = it->second;
+    std::map<std::string, App::WsDialog>::iterator dlg = app.ws_dialog.find(cid);
+    std::string peer = dlg != app.ws_dialog.end() ? dlg->second.peer : std::string();
 
+    if (code == 180 || code == 183) {
+        if (!peer.empty()) ws_pending_reply(peer, 180);
+        return;
+    }
     if (code >= 200 && code < 300) {
         std::string body = extract_body(msg);
         if (!body.empty()) b->apply_remote_sdp(body);
         std::string host = telephony::advertise(app.cfg.local_sip_ip);
         app.wss->send(conn_id, build_ws_ack("sip:agent@" + host,
             raw_hdr(msg, "From"), raw_hdr(msg, "To"), cid, host));
+        if (dlg != app.ws_dialog.end()) {
+            dlg->second.to = raw_hdr(msg, "To");
+            std::string ct = raw_hdr(msg, "Contact");
+            size_t lt = ct.find('<'), gt = ct.find('>');
+            if (lt != std::string::npos && gt != std::string::npos && gt > lt) dlg->second.ruri = ct.substr(lt + 1, gt - lt - 1);
+            dlg->second.answered = true;
+        }
+        if (!peer.empty()) {
+            b->set_answered(true);
+            std::map<std::string, sipgw::CallBridge::Pointer>::iterator pb = app.bridge_by_browser.find(peer);
+            if (pb != app.bridge_by_browser.end()) pb->second->set_answered(true);
+            ws_pending_reply(peer, 200);
+        }
         if (b->direction() == sipgw::CallBridge::CARRIER_ORIGINATED &&
             !b->answered() && !b->sip_call_id().empty()) {
             app.agent->accept_call(b->sip_call_id(), b->hairpin_end_point());
@@ -2221,6 +2482,10 @@ static void handle_ws_response(uint64_t conn_id, const std::string &msg) {
     } else if (code >= 400) {
         if (!b->sip_call_id().empty()) app.agent->end_call(b->sip_call_id());
         destroy_bridge(b);
+        if (dlg != app.ws_dialog.end()) {
+            app.ws_dialog.erase(dlg);
+            if (!peer.empty()) ws_end_leg(peer, (int)code);
+        }
     }
 }
 
@@ -2263,6 +2528,8 @@ static void on_ws_message(uint64_t conn_id, const std::string &msg,
         app.wss->send(conn_id, build_sip_response(request, 200, "OK", "", "", ""));
         std::map<std::string, sipgw::CallBridge::Pointer>::iterator it =
             app.bridge_by_browser.find(cid);
+        ws_pending_reply(cid, 487);
+        ws_end_peer_of(cid, 487);
         if (it != app.bridge_by_browser.end()) {
             if (!it->second->sip_call_id().empty())
                 app.agent->end_call(it->second->sip_call_id());
@@ -2296,6 +2563,12 @@ static void on_ws_close(uint64_t conn_id) {
         if (!doomed[i]->sip_call_id().empty())
             app.agent->end_call(doomed[i]->sip_call_id());
         destroy_bridge(doomed[i]);
+        ws_end_peer_of(doomed[i]->browser_call_id(), 480);
+    }
+    for (std::map<std::string, App::WsPendingInvite>::iterator pi = app.ws_pending.begin();
+         pi != app.ws_pending.end();) {
+        if (pi->second.conn_id == conn_id) app.ws_pending.erase(pi++);
+        else ++pi;
     }
 }
 

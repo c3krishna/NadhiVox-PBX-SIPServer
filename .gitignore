@@ -9,3 +9,5 @@ __pycache__/
 *.pyo
 deploy/.env
 deploy/gateway.ini
+tests/e2e_webrtc/node_modules/
+tests/e2e_webrtc/jssip.bundle.js
