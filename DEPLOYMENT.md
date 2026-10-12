@@ -201,3 +201,13 @@ python3 workers/vm_notify.py
 python3 workers/crm_webhook.py   # optional
 uvicorn admin.app:app --host 0.0.0.0 --port 8080   # optional
 ```
+
+## SSH hardening (2026-10-12)
+
+`deploy/ssh/00-nadhivox-hardening.conf` goes to `/etc/ssh/sshd_config.d/`. It sorts first, so its values win over the rest
+of `sshd_config`. The settings: key-only logins, root only with a key, no password or keyboard-interactive (PAM)
+prompts, `MaxAuthTries 3`, no X11 forwarding. Before this, root had a password and the cloud image still allowed
+keyboard-interactive authentication through PAM, even with `PasswordAuthentication no`.
+
+Apply it safely: keep an SSH session open, then `sshd -t && systemctl reload ssh`, then test a NEW key login before
+closing that session. The previous configuration is saved in `/root/sshd-config-pre-hardening.tgz`.
