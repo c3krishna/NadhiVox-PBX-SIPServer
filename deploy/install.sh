@@ -15,8 +15,8 @@ if ((${#need[@]})); then
 fi
 
 if [ ! -f .env ]; then
-  umask 077
-  cat > .env <<ENV
+  # umask only for the secret file (a global umask 077 made the ACME webroot unreadable for nginx -> 403)
+  ( umask 077; cat > .env <<ENV
 PBX_HOSTNAME=${PBX_HOSTNAME:-pbx.nadhivox.in}
 SIP_DOMAIN=${SIP_DOMAIN:-nadhivox.in}
 PUBLIC_IP=${PUBLIC_IP:?set PUBLIC_IP (the Elastic IP) for the first install}
@@ -27,6 +27,7 @@ DB_PASSWORD=$(openssl rand -hex 24)
 ADMIN_TOKEN=$(openssl rand -hex 32)
 ACME_EMAIL=${ACME_EMAIL:-postmaster@nadhivox.in}
 ENV
+  )
   echo "wrote .env (secrets generated here, never printed)"
 fi
 set -a; . ./.env; set +a
@@ -37,7 +38,7 @@ set -a; . ./.env; set +a
 chmod 600 gateway.ini
 
 # nginx: HTTP (ACME) first, certificate, then the full site
-mkdir -p /var/www/certbot
+install -d -m 0755 /var/www/certbot
 site=/etc/nginx/sites-available/$PBX_HOSTNAME.conf
 if [ ! -s /etc/letsencrypt/live/$PBX_HOSTNAME/fullchain.pem ]; then
   # only the port-80 server block until the certificate exists
