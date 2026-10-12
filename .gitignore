@@ -7,3 +7,5 @@ obj/
 __pycache__/
 *.py[cod]
 *.pyo
+deploy/.env
+deploy/gateway.ini

@@ -1,0 +1,58 @@
+# NadhiVox PBX / SIP server on one host (pbx.nadhivox.in). Secrets in .env (0600, written by install.sh).
+# sipgw uses host networking: SIP 5060/udp + thousands of RTP ports; Postgres and admin listen on 127.0.0.1 only.
+name: nadhivox-pbx
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sipgw
+      POSTGRES_USER: sipgw
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # schema + migrations on first start only (no demo extensions: pbx_seed_*.sql are not mounted)
+      - ../db/pbx_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ../db/pbx_ivr.sql:/docker-entrypoint-initdb.d/02_ivr.sql:ro
+      - ../db/pbx_features.sql:/docker-entrypoint-initdb.d/03_features.sql:ro
+      - ../db/pbx_notify.sql:/docker-entrypoint-initdb.d/04_notify.sql:ro
+      - ../db/pbx_webhooks.sql:/docker-entrypoint-initdb.d/05_webhooks.sql:ro
+      - ../db/pbx_miniai.sql:/docker-entrypoint-initdb.d/06_miniai.sql:ro
+      - ../db/pbx_vm_features.sql:/docker-entrypoint-initdb.d/07_vm_features.sql:ro
+    ports: ["127.0.0.1:5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sipgw -d sipgw"]
+      interval: 10s
+      retries: 10
+
+  sipgw:
+    image: ${REGISTRY:-gitea.worktual.tech/krishnakumar}/nadhivox-pbx-sipgw:${IMAGE_TAG:-dev}
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    restart: unless-stopped
+    network_mode: host
+    depends_on: { postgres: { condition: service_healthy } }
+    environment:
+      SIPGW_CERT_CN: ${PBX_HOSTNAME}
+    volumes:
+      - ./gateway.ini:/etc/sipgw/gateway.ini:ro
+      - sipgwcerts:/etc/sipgw/certs
+      - media:/var/lib/sipgw
+
+  admin:
+    image: ${REGISTRY:-gitea.worktual.tech/krishnakumar}/nadhivox-pbx-admin:${IMAGE_TAG:-dev}
+    build: { context: .., dockerfile: deploy/admin.Dockerfile }
+    restart: unless-stopped
+    depends_on: { postgres: { condition: service_healthy } }
+    environment:
+      SIPGW_DB: host=postgres port=5432 user=sipgw password=${DB_PASSWORD} dbname=sipgw
+      SIPGW_ADMIN_TOKEN: ${ADMIN_TOKEN}
+      SIPGW_PUBLIC_HOST: ${PBX_HOSTNAME}
+      SIPGW_WSS_URL: wss://${PBX_HOSTNAME}/ws
+      SIPGW_SIP_DOMAIN: ${SIP_DOMAIN}
+      SIPGW_STUN: ${STUN_URL:-stun:mail.nadhivox.in:3478}
+    ports: ["127.0.0.1:8080:8080"]
+
+volumes:
+  pgdata:
+  sipgwcerts:
+  media:

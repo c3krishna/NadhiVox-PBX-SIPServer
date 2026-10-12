@@ -1,0 +1,40 @@
+# Rendered by deploy/install.sh from gateway.ini.template - edit the template.
+# Trunks, DIDs and extensions live in Postgres (admin panel); sipgw_app reloads them every pbx_refresh_seconds.
+[gateway]
+db_enabled=1
+db_conninfo=host=127.0.0.1 port=5432 user=sipgw password=${DB_PASSWORD} dbname=sipgw
+pbx_refresh_seconds=30
+pbx_qualify_seconds=30
+pbx_persist_bindings=1
+rtp_latch_mode=1
+gw_id=1
+gw_name=nadhivox-pbx-01
+# private interface address (bind); public_ip = the Elastic IP written into SIP / SDP
+local_sip_ip=${PRIVATE_IP}
+local_sip_port=5060
+public_ip=${PUBLIC_IP}
+# internal hairpin between call legs - must differ from local_sip_ip
+local_media_ip=127.0.0.1
+channel_offset=0
+# SIP RTP ports = 10000 .. 10000 + 2 x capacity
+capacity=${CAPACITY}
+sip_gw_type=5
+sip_log=1
+sip_debug=0
+registrar_default_expires=600
+registrar_min_expires=60
+
+# Browser softphones: JsSIP over wss://${PBX_HOSTNAME}/ws (nginx -> 127.0.0.1:8089). Media binds local_sip_ip
+# (default when public_ip is set) on rtp_port_start..rtp_port_end and is announced as public_ip.
+[webrtc]
+enabled=1
+ws_listen_ip=127.0.0.1
+ws_listen_port=8089
+tls_cert_path=/etc/sipgw/certs/fullchain.pem
+tls_key_path=/etc/sipgw/certs/privkey.pem
+dtls_cert_path=/etc/sipgw/certs/fullchain.pem
+dtls_key_path=/etc/sipgw/certs/privkey.pem
+ice_lite=1
+rtp_port_start=20000
+rtp_port_end=21000
+opus_enabled=1
